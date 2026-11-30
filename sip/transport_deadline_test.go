@@ -232,9 +232,8 @@ func TestTCPExpiredWriteDoesNotTouchSocket(t *testing.T) {
 
 	probe := &activeWriteProbe{Conn: local, started: make(chan struct{})}
 	conn := (&TransportTCP{WriteTimeout: time.Second}).newConnection(probe, 1)
-	n, err, started := conn.writeWithDeadline([]byte("expired"), time.Now().Add(-time.Second))
+	n, err := conn.writeSocket([]byte("expired"), time.Now().Add(-time.Second))
 	require.Zero(t, n)
-	require.False(t, started)
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 	require.Zero(t, probe.deadlines.Load())
 	require.Zero(t, probe.writes.Load())
@@ -242,4 +241,50 @@ func TestTCPExpiredWriteDoesNotTouchSocket(t *testing.T) {
 	n, err = conn.Write([]byte("next"))
 	require.NoError(t, err)
 	require.Equal(t, len("next"), n)
+}
+
+type reentrantWriteMessage struct {
+	Message
+	onMarshal func()
+}
+
+func (m *reentrantWriteMessage) StringWrite(w io.StringWriter) {
+	m.onMarshal()
+	m.Message.StringWrite(w)
+}
+
+func TestStreamWriteMsgMarshalsOutsideWriteLock(t *testing.T) {
+	for _, network := range []string{"tcp", "ws"} {
+		t.Run(network, func(t *testing.T) {
+			local, peer := net.Pipe()
+			defer local.Close()
+			defer peer.Close()
+			go io.Copy(io.Discard, peer)
+
+			var conn interface {
+				Write([]byte) (int, error)
+				WriteMsg(Message) error
+			}
+			switch network {
+			case "tcp":
+				conn = (&TransportTCP{}).newConnection(local, 1)
+			case "ws":
+				conn = (&TransportWS{}).newConnection(local, 1, false)
+			}
+			msg := &reentrantWriteMessage{
+				Message:   NewResponse(200, "OK"),
+				onMarshal: func() { _, _ = conn.Write([]byte("\r\n")) },
+			}
+			done := make(chan error, 1)
+			go func() { done <- conn.WriteMsg(msg) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("custom marshaler blocked writing to the same connection")
+			}
+		})
+	}
 }

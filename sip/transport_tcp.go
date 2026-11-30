@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,8 +29,10 @@ type TransportTCP struct {
 
 	// WriteTimeout sets the TCP or TLS socket deadline relative to entry into
 	// Write. A queued write checks for expiry when it acquires the write lock.
-	// It is copied when the connection is created. A non-positive value
-	// disables the timeout.
+	// A socket write error closes the shared connection, except for a deadline
+	// exceeded with no bytes written on a plain TCP socket.
+	// The timeout is copied when the connection is created. A non-positive
+	// value disables the timeout.
 	WriteTimeout time.Duration
 
 	pool *ConnectionPool
@@ -264,10 +267,16 @@ type TCPConnection struct {
 
 	readTimeout  time.Duration
 	writeTimeout time.Duration
+
 	writeMu      sync.Mutex
+	writeAborted atomic.Bool
 
 	mu       sync.RWMutex
 	refcount int
+}
+
+func (c *TCPConnection) isWriteAborted() bool {
+	return c.writeAborted.Load()
 }
 
 func (c *TCPConnection) Ref(i int) int {
@@ -283,12 +292,19 @@ func (c *TCPConnection) Close() error {
 	c.mu.Lock()
 	c.refcount = 0
 	c.mu.Unlock()
+	if c.isWriteAborted() {
+		return nil
+	}
 	DefaultLogger().Debug("TCP doing hard close", "ip", c.LocalAddr().String(), "dst", c.RemoteAddr().String(), "ref", 0)
 	return c.Conn.Close()
 }
 
 func (c *TCPConnection) TryClose() (int, error) {
 	c.mu.Lock()
+	if c.refcount == 0 && c.isWriteAborted() {
+		c.mu.Unlock()
+		return 0, nil
+	}
 	c.refcount--
 	ref := c.refcount
 	c.mu.Unlock()
@@ -303,6 +319,9 @@ func (c *TCPConnection) TryClose() (int, error) {
 	}
 
 	DefaultLogger().Debug("TCP closing", "ip", c.LocalAddr().String(), "dst", c.RemoteAddr().String(), "ref", ref)
+	if c.isWriteAborted() {
+		return ref, nil
+	}
 	return ref, c.Conn.Close()
 }
 
@@ -321,45 +340,66 @@ func (c *TCPConnection) Read(b []byte) (n int, err error) {
 	return n, err
 }
 
-func (c *TCPConnection) Write(b []byte) (n int, err error) {
-	if c.writeTimeout > 0 {
-		var started bool
-		n, err, started = c.writeWithDeadline(b, time.Now().Add(c.writeTimeout))
-		if !started {
-			return 0, err
-		}
-	} else {
-		n, err = c.Conn.Write(b)
+func (c *TCPConnection) Write(b []byte) (int, error) {
+	if c.isWriteAborted() {
+		return 0, net.ErrClosed
 	}
 
-	if SIPDebug {
+	var deadline time.Time
+	if c.writeTimeout > 0 {
+		deadline = time.Now().Add(c.writeTimeout)
+	}
+	n, err := c.writeSocket(b, deadline)
+	if SIPDebug && n > 0 {
 		logSIPWrite("TCP", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b[:n])
 	}
 	return n, err
 }
 
-func (c *TCPConnection) writeWithDeadline(b []byte, deadline time.Time) (n int, err error, started bool) {
+func (c *TCPConnection) writeSocket(b []byte, deadline time.Time) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.isWriteAborted() {
+		return 0, net.ErrClosed
+	}
 
-	if time.Until(deadline) <= 0 {
-		return 0, os.ErrDeadlineExceeded, false
+	if !deadline.IsZero() {
+		// An expired writer must leave the stream and its deadline untouched.
+		if time.Until(deadline) <= 0 {
+			return 0, os.ErrDeadlineExceeded
+		}
+		if err := c.Conn.SetWriteDeadline(deadline); err != nil {
+			return 0, err
+		}
 	}
-	if err := c.Conn.SetWriteDeadline(deadline); err != nil {
-		return 0, err, false
+
+	n, err := c.Conn.Write(b)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
 	}
-	n, err = c.Conn.Write(b)
-	return n, err, true
+	if err != nil {
+		// Only a known plaintext socket can safely reuse a timed-out write
+		// that made no progress. TLS may have written part of a record.
+		if _, plainTCP := c.Conn.(*net.TCPConn); plainTCP && n == 0 && errors.Is(err, os.ErrDeadlineExceeded) {
+			return n, err
+		}
+		// A failed write can leave an incomplete SIP message in the stream.
+		c.writeAborted.Store(true)
+		abortStreamWrite(c.Conn)
+	}
+	return n, err
 }
 
 func (c *TCPConnection) WriteMsg(msg Message) error {
+	if c.isWriteAborted() {
+		return fmt.Errorf("conn %s write err=%w", c.RemoteAddr().String(), net.ErrClosed)
+	}
 	buf := bufPool.Get().(*bytes.Buffer)
 	defer bufPool.Put(buf)
 	buf.Reset()
 	msg.StringWrite(buf)
-	data := buf.Bytes()
 
-	n, err := c.Write(data)
+	n, err := c.Write(buf.Bytes())
 	if err != nil {
 		return fmt.Errorf("conn %s write err=%w", c.RemoteAddr().String(), err)
 	}
@@ -368,8 +408,5 @@ func (c *TCPConnection) WriteMsg(msg Message) error {
 		return fmt.Errorf("wrote 0 bytes")
 	}
 
-	if n != len(data) {
-		return fmt.Errorf("fail to write full message")
-	}
 	return nil
 }
