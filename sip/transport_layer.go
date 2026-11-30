@@ -41,6 +41,7 @@ type TransportLayer struct {
 	// connectionReuse will force connection reuse when passing request
 	connectionReuse bool
 	readFilter      TransportReadFilter
+	tlsServerName   func(*Request) string
 
 	// dnsPreferSRV does always SRV lookup first
 	dnsPreferSRV bool
@@ -60,6 +61,19 @@ func WithTransportLayerLogger(logger *slog.Logger) TransportLayerOption {
 func WithTransportLayerConnectionReuse(f bool) TransportLayerOption {
 	return func(l *TransportLayer) {
 		l.connectionReuse = f
+	}
+}
+
+// WithTransportLayerTLSServerName selects a fallback TLS server name when a new
+// connection is needed for an IP-literal next hop. Return "" to verify the IP.
+// An explicit tls.Config.ServerName takes precedence over the selected name;
+// hostname next hops use their own name without calling the selector.
+// The selector must be safe for concurrent use. Only return a name when routing
+// configuration establishes that the IP target belongs to that peer. No name is
+// inherited automatically from earlier requests. Existing connection reuse is unchanged.
+func WithTransportLayerTLSServerName(selectName func(*Request) string) TransportLayerOption {
+	return func(l *TransportLayer) {
+		l.tlsServerName = selectName
 	}
 }
 
@@ -442,6 +456,14 @@ func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Reque
 	}
 
 	if c == nil {
+		if network == "tls" && l.tlsServerName != nil {
+			if _, err := netip.ParseAddr(dhost); err == nil {
+				if name := l.tlsServerName(req); name != "" {
+					raddr.Hostname = name
+					req.raddr = raddr
+				}
+			}
+		}
 		if l.log.Enabled(ctx, slog.LevelDebug) {
 			// printing laddr adds some execution
 			l.log.Debug("Creating connection", "laddr", laddr.String(), "raddr", raddr.String(), "network", network)

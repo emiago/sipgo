@@ -131,6 +131,28 @@ func generateTLSConfig(certFile string, keyFile string, rootPems []byte) (*tls.C
 }
 ```
 
+For an IP Contact or Route that belongs to a configured TLS peer, select the
+expected certificate name independently of the connection address:
+
+```go
+ua, err := sipgo.NewUA(sipgo.WithUserAgentTransportLayerOptions(
+    sip.WithTransportLayerTLSServerName(func(req *sip.Request) string {
+        if req.Destination() == "192.0.2.10:5061" {
+            return "carrier.example.com"
+        }
+        return "" // Keep IP verification for other targets.
+    }),
+))
+```
+
+The selector runs when a new TLS connection is needed for an IP next hop,
+including generated ACK/BYE requests. An explicit `tls.Config.ServerName` still
+overrides its result; a hostname next hop uses its own name. Configure this only
+for known peer targets. Names are not inferred from previous DNS answers, and
+connection reuse is unchanged. For one carrier, the existing
+`WithUserAgenTLSConfig(&tls.Config{ServerName: "carrier.example.com"})` option
+already supplies the expected name for all TLS connections using that user agent.
+
 ### UAC first
 
 If you are acting as client first, you can say to client which host:port to use, and this connection will be
