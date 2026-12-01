@@ -38,7 +38,7 @@ func (t *TransportTLS) String() string {
 
 // CreateConnection creates TLS connection for TCP transport
 func (t *TransportTLS) CreateConnection(ctx context.Context, laddr Addr, raddr Addr, handler MessageHandler) (Connection, error) {
-	isNew := false
+	dialed := make([]*TCPConnection, 0, poolBorrowAttempts)
 	conn, err := t.pool.addSingleflight(raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
 		hostname := raddr.Hostname
 		if hostname == "" {
@@ -77,15 +77,16 @@ func (t *TransportTLS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 
 		t.log.Debug("New connection", "raddr", raddr)
 		c := t.newConnection(tlsConn, 2+TransportIdleConnection)
-		isNew = true
+		dialed = append(dialed, c)
 		return c, nil
 	})
+	// Start one reader per dial made by this caller. A pool retry can return
+	// a different caller's connection after this caller's socket retires.
+	for _, c := range dialed {
+		go t.readConnection(c, c.LocalAddr().String(), c.RemoteAddr().String(), handler)
+	}
 	if err != nil {
 		return nil, err
 	}
-	c := conn.(*TCPConnection)
-	if isNew {
-		go t.readConnection(c, c.LocalAddr().String(), c.RemoteAddr().String(), handler)
-	}
-	return c, nil
+	return conn.(*TCPConnection), nil
 }
