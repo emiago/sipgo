@@ -533,9 +533,13 @@ func (l *TransportLayer) serverRequestConnection(ctx context.Context, req *Reque
 			return c, nil
 		}
 
-		// Fail with via host
-		// NOTE: This can happen at any point when server sending response and we are not handling those cases.
-		// Generally this may have issue with setups where connections are closed after each response
+		// https://datatracker.ietf.org/doc/html/rfc3261#section-18.2.2
+		// Connection is gone, so open new one to source of request.
+		// Via host (and received) is set by client and it must not decide where we connect
+		if l.log.Enabled(ctx, slog.LevelDebug) {
+			l.log.Debug("Creating server connection to source", "raddr", raddr.String(), "network", network)
+		}
+		return transport.CreateConnection(ctx, Addr{}, raddr, l.handleMessage)
 	}
 
 	raddr := Addr{
