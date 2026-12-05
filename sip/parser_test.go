@@ -65,14 +65,42 @@ func TestParseSIPHeaderParamsLimit(t *testing.T) {
 	previous := ParseMaxHeaderParams
 	ParseMaxHeaderParams = 3
 	t.Cleanup(func() { ParseMaxHeaderParams = previous })
-	for _, raw := range []string{
-		"OPTIONS sip:example.com SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bK-test;aa=1;bb=2;cc=3\r\nContent-Length: 0\r\n\r\n",
-		"OPTIONS sip:example.com;aa=1;bb=2;cc=3;dd=4 SIP/2.0\r\nContent-Length: 0\r\n\r\n",
-		"OPTIONS sip:example.com?aa=1&bb=2&cc=3&dd=4 SIP/2.0\r\nContent-Length: 0\r\n\r\n",
+	for _, test := range []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "via over limit",
+			raw:  "OPTIONS sip:example.com SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bK-test;aa=1;bb=2;cc=3\r\nContent-Length: 0\r\n\r\n",
+		},
+		{
+			name: "uri over limit",
+			raw:  "OPTIONS sip:example.com;aa=1;bb=2;cc=3;dd=4 SIP/2.0\r\nContent-Length: 0\r\n\r\n",
+		},
+		{
+			name: "uri query over limit",
+			raw:  "OPTIONS sip:example.com?aa=1&bb=2&cc=3&dd=4 SIP/2.0\r\nContent-Length: 0\r\n\r\n",
+		},
+		{
+			name: "from over limit",
+			raw:  "OPTIONS sip:example.com SIP/2.0\r\nFrom: <sip:a@example.com>;aa=1;bb=2;cc=3;dd=4\r\nContent-Length: 0\r\n\r\n",
+		},
+		{
+			name: "route without stored params",
+			raw:  "OPTIONS sip:example.com SIP/2.0\r\nRoute: <sip:proxy.example.com>;aa=1;bb=2;cc=3;dd=4\r\nContent-Length: 0\r\n\r\n",
+		},
 	} {
-		_, err := NewParser().ParseSIP([]byte(raw))
-		require.ErrorIs(t, err, ErrTooManyHeaderParams)
+		t.Run(test.name, func(t *testing.T) {
+			_, err := NewParser().ParseSIP([]byte(test.raw))
+			require.ErrorIs(t, err, ErrTooManyHeaderParams)
+		})
 	}
+
+	t.Run("from at limit", func(t *testing.T) {
+		raw := "OPTIONS sip:example.com SIP/2.0\r\nFrom: <sip:a@example.com>;aa=1;bb=2;cc=3\r\nContent-Length: 0\r\n\r\n"
+		_, err := NewParser().ParseSIP([]byte(raw))
+		require.NoError(t, err)
+	})
 }
 
 func testParseHeader(t *testing.T, parser *Parser, header string) Header {

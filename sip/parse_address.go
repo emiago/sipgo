@@ -7,9 +7,10 @@ import (
 )
 
 type nameAddress struct {
-	displayName  string
-	uri          *Uri
-	headerParams *HeaderParams
+	displayName      string
+	uri              *Uri
+	headerParams     *HeaderParams
+	headerParamCount int
 }
 
 type addressFSM func(dispName *nameAddress, s string) (addressFSM, string, error)
@@ -147,27 +148,21 @@ func addressStateUri(a *nameAddress, s string) (addressFSM, string, error) {
 
 func addressStateHeaderParams(a *nameAddress, s string) (addressFSM, string, error) {
 
-	addParam := func(equal int, s string) {
-
+	addParam := func(equal int, s string) error {
 		if equal > 0 {
 			name := s[:equal]
 			val := s[equal+1:]
-			if a.headerParams != nil {
-				a.headerParams.Add(name, val)
-			}
-			return
+			return addHeaderParam(a.headerParams, name, val, &a.headerParamCount)
 		}
 
 		if len(s) == 0 {
 			// could be just ;
-			return
+			return nil
 		}
 
 		// Case when we have key name but not value. ex ;+siptag;
 		name := s[:]
-		if a.headerParams != nil {
-			a.headerParams.Add(name, "")
-		}
+		return addHeaderParam(a.headerParams, name, "", &a.headerParamCount)
 	}
 
 	equal := -1
@@ -178,12 +173,16 @@ func addressStateHeaderParams(a *nameAddress, s string) (addressFSM, string, err
 		}
 
 		if c == ';' {
-			addParam(equal, s[:i])
+			if err := addParam(equal, s[:i]); err != nil {
+				return nil, s, err
+			}
 			return addressStateHeaderParams, s[i+1:], nil
 		}
 	}
 
-	addParam(equal, s)
+	if err := addParam(equal, s); err != nil {
+		return nil, s, err
+	}
 	return nil, s, nil
 }
 
