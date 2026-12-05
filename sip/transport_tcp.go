@@ -3,12 +3,14 @@ package sip
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -263,6 +265,12 @@ type TCPConnection struct {
 	readTimeout  time.Duration
 	writeTimeout time.Duration
 
+	// writeMu serializes deadline, write and failure handling. It is held across
+	// blocking I/O, so Close and retire must not take it.
+	writeMu sync.Mutex
+	// retired is set once a failed write may have left a partial message.
+	retired atomic.Bool
+
 	mu       sync.RWMutex
 	refcount int
 }
@@ -276,11 +284,45 @@ func (c *TCPConnection) Ref(i int) int {
 	return ref
 }
 
+// tryRef takes a reference unless the connection is retired. The flag is read
+// after the reference is taken, so no tryRef succeeds once retire has returned.
+// Success means the connection was usable when referenced; a later failed write
+// can still retire it.
+func (c *TCPConnection) tryRef() bool {
+	c.Ref(1)
+	if c.retired.Load() {
+		c.Ref(-1)
+		return false
+	}
+	return true
+}
+
+// retire takes the connection out of service after a failed write; an ordinary
+// Close does not retire it. References are released as usual. retire leaves
+// the pool alone: closing the socket ends the reader, whose cleanup removes the
+// entry, and lookups reject retired connections until then. Pool methods call
+// Close and TryClose with the pool lock held, so those must never call retire.
+func (c *TCPConnection) retire() {
+	if c.retired.Swap(true) {
+		return
+	}
+	// tls.Conn.Close sends close_notify into the damaged stream and can block
+	// for seconds on a peer that is not reading, so close the socket underneath.
+	sock := c.Conn
+	if tc, ok := sock.(*tls.Conn); ok {
+		sock = tc.NetConn()
+	}
+	_ = sock.Close()
+}
+
 func (c *TCPConnection) Close() error {
 	c.mu.Lock()
 	c.refcount = 0
 	c.mu.Unlock()
 	DefaultLogger().Debug("TCP doing hard close", "ip", c.LocalAddr().String(), "dst", c.RemoteAddr().String(), "ref", 0)
+	if c.retired.Load() {
+		return nil // retire closes the socket underneath, or is about to
+	}
 	return c.Conn.Close()
 }
 
@@ -318,9 +360,20 @@ func (c *TCPConnection) Read(b []byte) (n int, err error) {
 	return n, err
 }
 
+// Write retires the connection on any failure, including a short write, a
+// zero-byte timeout and a failed deadline: the stream may hold a partial
+// message. The caller must reconnect; Write never retransmits.
 func (c *TCPConnection) Write(b []byte) (n int, err error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	if c.retired.Load() {
+		return 0, net.ErrClosed
+	}
+
 	if c.writeTimeout > 0 {
 		if err := c.Conn.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
+			c.retire()
 			return 0, err
 		}
 	}
@@ -330,6 +383,12 @@ func (c *TCPConnection) Write(b []byte) (n int, err error) {
 	if SIPDebug {
 		logSIPWrite("TCP", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b[:n])
 	}
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		c.retire()
+	}
 	return n, err
 }
 
@@ -338,19 +397,9 @@ func (c *TCPConnection) WriteMsg(msg Message) error {
 	defer bufPool.Put(buf)
 	buf.Reset()
 	msg.StringWrite(buf)
-	data := buf.Bytes()
 
-	n, err := c.Write(data)
-	if err != nil {
+	if _, err := c.Write(buf.Bytes()); err != nil {
 		return fmt.Errorf("conn %s write err=%w", c.RemoteAddr().String(), err)
-	}
-
-	if n == 0 {
-		return fmt.Errorf("wrote 0 bytes")
-	}
-
-	if n != len(data) {
-		return fmt.Errorf("fail to write full message")
 	}
 	return nil
 }

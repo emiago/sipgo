@@ -38,7 +38,7 @@ func (t *TransportTLS) String() string {
 
 // CreateConnection creates TLS connection for TCP transport
 func (t *TransportTLS) CreateConnection(ctx context.Context, laddr Addr, raddr Addr, handler MessageHandler) (Connection, error) {
-	isNew := false
+	var dialed *TCPConnection
 	conn, err := t.pool.addSingleflight(raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
 		hostname := raddr.Hostname
 		if hostname == "" {
@@ -77,14 +77,14 @@ func (t *TransportTLS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 
 		t.log.Debug("New connection", "raddr", raddr)
 		c := t.newConnection(tlsConn, 2+TransportIdleConnection)
-		isNew = true
+		dialed = c
 		return c, nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	c := conn.(*TCPConnection)
-	if isNew {
+	if c == dialed {
 		go t.readConnection(c, c.LocalAddr().String(), c.RemoteAddr().String(), handler)
 	}
 	return c, nil
