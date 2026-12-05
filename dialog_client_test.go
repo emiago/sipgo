@@ -151,24 +151,31 @@ func TestDialogClientMultiRequest(t *testing.T) {
 
 func TestDialogClientMultiResponses(t *testing.T) {
 
-	t.Run("ProvisionalLoop", func(t *testing.T) {
-		client := testClient(t, func(req *sip.Request) *sip.Response {
-			return sip.NewResponseFromRequest(req, 100, "Trying", nil)
+	t.Run("AnsweredAfterRepeatedProgress", func(t *testing.T) {
+		client := testClientResponder(t, func(req *sip.Request, w *siptest.ClientTxResponder) {
+			progress := sip.NewResponseFromRequest(req, 183, "Session Progress", nil)
+			for i := 0; i < 12; i++ {
+				w.Receive(progress)
+			}
+			w.Receive(sip.NewResponseFromRequest(req, 200, "OK", nil))
 		})
 
-		dua := DialogUA{
-			Client: client,
-		}
-		d, err := dua.Invite(context.TODO(), sip.Uri{User: "test", Host: "localhost"}, nil)
+		dua := DialogUA{Client: client}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		d, err := dua.Invite(ctx, sip.Uri{User: "test", Host: "localhost"}, nil)
 		require.NoError(t, err)
-		go func() {
-			// Receive more provisional
-			for i := 0; i < 10; i++ {
-				d.inviteTx.(*sip.ClientTx).Receive(sip.NewResponseFromRequest(d.InviteRequest, 100, "Trying", nil))
+		defer d.inviteTx.Terminate()
+		var progressCount int
+		err = d.WaitAnswer(ctx, AnswerOptions{OnResponse: func(res *sip.Response) error {
+			if res.StatusCode == 183 {
+				progressCount++
 			}
-		}()
-		err = d.WaitAnswer(context.TODO(), AnswerOptions{})
-		require.Error(t, err)
+			return nil
+		}})
+		require.NoError(t, err)
+		assert.Equal(t, 12, progressCount)
+		assert.Equal(t, 200, d.InviteResponse.StatusCode)
 	})
 	t.Run("ProxyAuthLoop", func(t *testing.T) {
 		var sentReq *sip.Request
