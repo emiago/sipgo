@@ -242,11 +242,7 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 	var r *sip.Response
 	var err error
 	authAttempts := 0
-	for i := 0; ; i++ {
-		if i > 10 {
-			// Preventing some long loops
-			return fmt.Errorf("more than 10 responses received")
-		}
+	for {
 		select {
 		case r = <-tx.Responses():
 			s.InviteResponse = r
