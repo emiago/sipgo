@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gobwas/ws"
@@ -34,9 +35,10 @@ type TransportWS struct {
 	// value disables the timeout.
 	ReadTimeout time.Duration
 
-	// WriteTimeout limits how long a WS or WSS connection may block writing a
-	// frame. It is copied when the connection is created. A non-positive value
-	// disables the timeout.
+	// WriteTimeout limits an active WS or WSS frame write. The deadline is set
+	// after taking the write lock. A failed frame write closes the shared
+	// connection. The timeout is copied when the connection is created.
+	// A non-positive value disables the timeout.
 	WriteTimeout time.Duration
 
 	connectionReuse bool
@@ -347,6 +349,12 @@ type WSConnection struct {
 	mu       sync.RWMutex
 	refcount int
 	writeMu  sync.Mutex
+
+	writeAborted atomic.Bool
+}
+
+func (c *WSConnection) isWriteAborted() bool {
+	return c.writeAborted.Load()
 }
 
 func (c *WSConnection) Ref(i int) int {
@@ -363,12 +371,19 @@ func (c *WSConnection) Close() error {
 	c.mu.Lock()
 	c.refcount = 0
 	c.mu.Unlock()
+	if c.isWriteAborted() {
+		return nil
+	}
 	DefaultLogger().Debug("WS doing hard close", "ip", c.RemoteAddr().String())
 	return c.Conn.Close()
 }
 
 func (c *WSConnection) TryClose() (int, error) {
 	c.mu.Lock()
+	if c.refcount == 0 && c.isWriteAborted() {
+		c.mu.Unlock()
+		return 0, nil
+	}
 	c.refcount--
 	ref := c.refcount
 	c.mu.Unlock()
@@ -382,6 +397,9 @@ func (c *WSConnection) TryClose() (int, error) {
 		return 0, nil
 	}
 	DefaultLogger().Debug("WS closing", "ip", c.RemoteAddr().String(), "ref", ref)
+	if c.isWriteAborted() {
+		return ref, nil
+	}
 	return ref, c.Conn.Close()
 }
 
@@ -479,13 +497,8 @@ func (c *WSConnection) Write(b []byte) (n int, err error) {
 }
 
 func (c *WSConnection) writeFrame(op ws.OpCode, b []byte) (n int, err error) {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-
-	if c.writeTimeout > 0 {
-		if err := c.Conn.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
-			return 0, err
-		}
+	if c.isWriteAborted() {
+		return 0, net.ErrClosed
 	}
 
 	if SIPDebug && op == ws.OpText {
@@ -496,19 +509,43 @@ func (c *WSConnection) writeFrame(op ws.OpCode, b []byte) (n int, err error) {
 	if c.clientSide {
 		fs = ws.MaskFrameInPlace(fs)
 	}
-	err = ws.WriteFrame(c.Conn, fs)
 
-	return len(b), err
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.isWriteAborted() {
+		return 0, net.ErrClosed
+	}
+	if c.writeTimeout > 0 {
+		if err := c.Conn.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
+			return 0, err
+		}
+	}
+	// Keep the header separate so Write reports only bytes from the payload.
+	err = ws.WriteHeader(c.Conn, fs.Header)
+	if err == nil {
+		n, err = c.Conn.Write(fs.Payload)
+	}
+	if err != nil {
+		// A failed frame may have left bytes in the stream. Retire it before
+		// releasing the write lock so the next frame cannot follow those bytes.
+		c.writeAborted.Store(true)
+		abortStreamWrite(c.Conn)
+	}
+
+	return n, err
 }
 
 func (c *WSConnection) WriteMsg(msg Message) error {
+	if c.isWriteAborted() {
+		return fmt.Errorf("conn %s write err=%w", c.RemoteAddr().String(), net.ErrClosed)
+	}
+
 	buf := bufPool.Get().(*bytes.Buffer)
 	defer bufPool.Put(buf)
 	buf.Reset()
 	msg.StringWrite(buf)
-	data := buf.Bytes()
 
-	n, err := c.Write(data)
+	n, err := c.writeFrame(ws.OpText, buf.Bytes())
 	if err != nil {
 		return fmt.Errorf("conn %s write err=%w", c.RemoteAddr().String(), err)
 	}
@@ -517,8 +554,5 @@ func (c *WSConnection) WriteMsg(msg Message) error {
 		return fmt.Errorf("wrote 0 bytes")
 	}
 
-	if n != len(data) {
-		return fmt.Errorf("fail to write full message")
-	}
 	return nil
 }
