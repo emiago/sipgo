@@ -231,6 +231,8 @@ var (
 // Retry stale digest nonces; see issue #329.
 const maxAuthAttempts = 2
 
+const maxProvisionalResponses = 50
+
 // WaitAnswer waits for success response or returns ErrDialogResponse in case non 2xx
 // Canceling context while waiting 2xx will send Cancel request. It will block until 1xx provisional is not received
 // If Canceling succesfull context.Canceled error is returned
@@ -242,6 +244,7 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 	var r *sip.Response
 	var err error
 	authAttempts := 0
+	provisionalResponses := 0
 	for {
 		select {
 		case r = <-tx.Responses():
@@ -260,6 +263,16 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 			return errors.Join(fmt.Errorf("transaction terminated"), tx.Err())
 		}
 
+		provisional := r.IsProvisional()
+		if provisional {
+			provisionalResponses++
+			if provisionalResponses > maxProvisionalResponses {
+				defer tx.Terminate()
+				limitErr := fmt.Errorf("more than %d provisional INVITE responses received", maxProvisionalResponses)
+				return errors.Join(limitErr, s.inviteCancel(ctx, tx))
+			}
+		}
+
 		if opts.OnResponse != nil {
 			if err := opts.OnResponse(r); err != nil {
 				return err
@@ -270,7 +283,7 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 			break
 		}
 
-		if r.IsProvisional() {
+		if provisional {
 			continue
 		}
 
@@ -365,6 +378,8 @@ func (s *DialogClientSession) inviteCancel(ctx context.Context, tx sip.ClientTra
 	// Terminated) response for the original request, as an RFC 2543-
 	// compliant UAS will not generate such a response.  If there is no
 	// final response for the original request in 64*T1 seconds
+	deadline := time.NewTimer(64 * sip.T1)
+	defer deadline.Stop()
 loop_487:
 	for {
 		select {
@@ -376,7 +391,7 @@ loop_487:
 			break loop_487
 		case <-tx.Done():
 			return tx.Err()
-		case <-time.After(64 * sip.T1):
+		case <-deadline.C:
 			break loop_487
 		}
 	}

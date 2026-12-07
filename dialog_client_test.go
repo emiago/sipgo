@@ -151,10 +151,10 @@ func TestDialogClientMultiRequest(t *testing.T) {
 
 func TestDialogClientMultiResponses(t *testing.T) {
 
-	t.Run("AnsweredAfterRepeatedProgress", func(t *testing.T) {
+	t.Run("AnsweredAtProvisionalLimit", func(t *testing.T) {
 		client := testClientResponder(t, func(req *sip.Request, w *siptest.ClientTxResponder) {
 			progress := sip.NewResponseFromRequest(req, 183, "Session Progress", nil)
-			for i := 0; i < 12; i++ {
+			for i := 0; i < 50; i++ {
 				w.Receive(progress)
 			}
 			w.Receive(sip.NewResponseFromRequest(req, 200, "OK", nil))
@@ -174,8 +174,44 @@ func TestDialogClientMultiResponses(t *testing.T) {
 			return nil
 		}})
 		require.NoError(t, err)
-		assert.Equal(t, 12, progressCount)
+		assert.Equal(t, 50, progressCount)
 		assert.Equal(t, 200, d.InviteResponse.StatusCode)
+	})
+	t.Run("CancelAfterProvisionalLimit", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cancelReceived := make(chan struct{})
+		client := testClientResponder(t, func(req *sip.Request, w *siptest.ClientTxResponder) {
+			switch req.Method {
+			case sip.INVITE:
+				progress := sip.NewResponseFromRequest(req, 183, "Session Progress", nil)
+				for i := 0; i < 51; i++ {
+					w.Receive(progress)
+				}
+				select {
+				case <-cancelReceived:
+				case <-ctx.Done():
+				}
+				w.Receive(sip.NewResponseFromRequest(req, 487, "Request Terminated", nil))
+			case sip.CANCEL:
+				close(cancelReceived)
+				w.Receive(sip.NewResponseFromRequest(req, 200, "OK", nil))
+			}
+		})
+		dua := DialogUA{Client: client}
+		d, err := dua.Invite(ctx, sip.Uri{User: "test", Host: "localhost"}, nil)
+		require.NoError(t, err)
+		defer d.inviteTx.Terminate()
+		var progressCount int
+		err = d.WaitAnswer(ctx, AnswerOptions{OnResponse: func(res *sip.Response) error {
+			if res.IsProvisional() {
+				progressCount++
+			}
+			return nil
+		}})
+		require.EqualError(t, err, "more than 50 provisional INVITE responses received")
+		assert.Equal(t, 50, progressCount)
+		assert.Equal(t, 487, d.InviteResponse.StatusCode)
 	})
 	t.Run("ProxyAuthLoop", func(t *testing.T) {
 		var sentReq *sip.Request
