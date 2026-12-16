@@ -126,14 +126,6 @@ func (s *DialogClientSession) buildReq(req *sip.Request) {
 		req.PrependHeader(mustHaveHeaders...)
 	}
 
-	// For safety make sure we are starting with our last dialog cseq num
-	cseq.SeqNo = s.lastCSeqNo.Load()
-
-	if !req.IsAck() && !req.IsCancel() {
-		// Do cseq increment within dialog
-		cseq.SeqNo++
-	}
-
 	// Check record route header
 	if s.InviteResponse != nil {
 		hdrs := s.InviteResponse.GetHeaders("record-route")
@@ -161,7 +153,10 @@ func (s *DialogClientSession) buildReq(req *sip.Request) {
 		req.AppendHeader(sip.HeaderClone(&s.UA.ContactHDR))
 	}
 
-	s.lastCSeqNo.Store(cseq.SeqNo)
+	// ACK and CANCEL reuse the sequence number of the request they refer to.
+	if !req.IsAck() && !req.IsCancel() {
+		cseq.SeqNo = s.lastCSeqNo.Add(1)
+	}
 	// Make sure transport matches original invite
 	req.SetTransport(s.InviteRequest.Transport())
 }
@@ -394,6 +389,8 @@ func (s *DialogClientSession) Ack(ctx context.Context) error {
 	return s.WriteAck(ctx, ack)
 }
 
+// WriteAck sends the ACK for the session's initial INVITE. If ack has no CSeq,
+// it uses the sequence number of that INVITE.
 func (s *DialogClientSession) WriteAck(ctx context.Context, ack *sip.Request) error {
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-13.2.2.4
 	//
@@ -599,6 +596,9 @@ func newCancelRequest(inviteRequest *sip.Request) *sip.Request {
 	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.From()))
 	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.To()))
 	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.CallID()))
+	if cseq := inviteRequest.CSeq(); cseq != nil {
+		cancelReq.AppendHeader(&sip.CSeqHeader{SeqNo: cseq.SeqNo, MethodName: sip.CANCEL})
+	}
 	sip.CopyHeaders("Route", inviteRequest, cancelReq)
 	cancelReq.SetSource(inviteRequest.Source())
 	cancelReq.Laddr = inviteRequest.Laddr

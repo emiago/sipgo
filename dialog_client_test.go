@@ -121,6 +121,7 @@ func TestDialogClientRequestRecordRouteHeaders(t *testing.T) {
 }
 
 func TestDialogClientMultiRequest(t *testing.T) {
+	ctx := context.Background()
 	var sentReq *sip.Request
 	client := testClient(t, func(req *sip.Request) *sip.Response {
 		sentReq = req
@@ -130,7 +131,7 @@ func TestDialogClientMultiRequest(t *testing.T) {
 	dua := DialogUA{
 		Client: client,
 	}
-	d, err := dua.Invite(context.TODO(), sip.Uri{User: "test", Host: "localhost"}, nil)
+	d, err := dua.Invite(ctx, sip.Uri{User: "test", Host: "localhost"}, nil)
 	require.NoError(t, err)
 	assert.NotNil(t, d.InviteRequest.From())
 	assert.NotNil(t, d.InviteRequest.To())
@@ -138,15 +139,66 @@ func TestDialogClientMultiRequest(t *testing.T) {
 	assert.NotEmpty(t, d.InviteRequest.CallID())
 	assert.NotEmpty(t, d.InviteRequest.MaxForwards())
 
-	err = d.WaitAnswer(context.TODO(), AnswerOptions{})
+	err = d.WaitAnswer(ctx, AnswerOptions{})
 	require.NoError(t, err)
-	d.Ack(context.TODO())
-	assert.Equal(t, d.InviteRequest.CSeq().SeqNo, sentReq.CSeq().SeqNo)
+	inviteCSeq := d.InviteRequest.CSeq().SeqNo
 
-	_, err = d.Do(context.Background(), sip.NewRequest(sip.INVITE, sip.Uri{User: "reinvite", Host: "localhost"}))
+	_, err = d.Do(ctx, sip.NewRequest(sip.OPTIONS, d.InviteRequest.Recipient))
 	require.NoError(t, err)
+	require.Equal(t, inviteCSeq+1, sentReq.CSeq().SeqNo)
 
-	assert.Equal(t, d.InviteRequest.CSeq().SeqNo+1, sentReq.CSeq().SeqNo)
+	require.NoError(t, d.Ack(ctx))
+	assert.Equal(t, &sip.CSeqHeader{SeqNo: inviteCSeq, MethodName: sip.ACK}, sentReq.CSeq())
+	assert.Equal(t, inviteCSeq+1, d.CSEQ())
+
+	reinvite := sip.NewRequest(sip.INVITE, sip.Uri{User: "reinvite", Host: "localhost"})
+	res, err := d.Do(ctx, reinvite)
+	require.NoError(t, err)
+	require.Equal(t, inviteCSeq+2, reinvite.CSeq().SeqNo)
+
+	_, err = d.Do(ctx, sip.NewRequest(sip.OPTIONS, reinvite.Recipient))
+	require.NoError(t, err)
+	require.NoError(t, d.WriteRequest(newAckRequestUAC(reinvite, res, nil)))
+	assert.Equal(t, &sip.CSeqHeader{SeqNo: inviteCSeq + 2, MethodName: sip.ACK}, sentReq.CSeq())
+	assert.Equal(t, inviteCSeq+3, d.CSEQ())
+}
+
+func TestDialogClientCancelCSeqAfterOptions(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var dialog *DialogClientSession
+	var cancelRequest *sip.Request
+	client := testClient(t, func(req *sip.Request) *sip.Response {
+		switch req.Method {
+		case sip.INVITE:
+			return sip.NewResponseFromRequest(req, 180, "Ringing", nil)
+		case sip.CANCEL:
+			cancelRequest = req
+			invite := dialog.InviteRequest
+			go dialog.inviteTx.(*sip.ClientTx).Receive(sip.NewResponseFromRequest(invite, 487, "Request Terminated", nil))
+		}
+		return sip.NewResponseFromRequest(req, 200, "OK", nil)
+	})
+	ua := DialogUA{Client: client}
+	var err error
+	dialog, err = ua.Invite(ctx, sip.Uri{User: "test", Host: "localhost"}, nil)
+	require.NoError(t, err)
+	inviteCSeq := dialog.InviteRequest.CSeq().SeqNo
+
+	options := sip.NewRequest(sip.OPTIONS, dialog.InviteRequest.Recipient)
+	err = dialog.WaitAnswer(ctx, AnswerOptions{OnResponse: func(*sip.Response) error {
+		if _, err := dialog.Do(ctx, options); err != nil {
+			return err
+		}
+		cancel()
+		return nil
+	}})
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotNil(t, cancelRequest)
+	assert.Equal(t, &sip.CSeqHeader{SeqNo: inviteCSeq, MethodName: sip.CANCEL}, cancelRequest.CSeq())
+	assert.Equal(t, inviteCSeq+1, options.CSeq().SeqNo)
+	assert.Equal(t, inviteCSeq+1, dialog.CSEQ())
 }
 
 func TestDialogClientMultiResponses(t *testing.T) {

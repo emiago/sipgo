@@ -15,6 +15,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDialogServerReadAckAfterOptions(t *testing.T) {
+	uri := sip.Uri{User: "uas", Host: "localhost"}
+	invite := sip.NewRequest(sip.INVITE, uri)
+	invite.AppendHeader(&sip.CSeqHeader{SeqNo: 100, MethodName: sip.INVITE})
+	dialog := DialogServerSession{Dialog: Dialog{InviteRequest: invite}}
+	dialog.InitWithState(sip.DialogStateEstablished)
+
+	options := sip.NewRequest(sip.OPTIONS, uri)
+	options.AppendHeader(&sip.CSeqHeader{SeqNo: 101, MethodName: sip.OPTIONS})
+	require.NoError(t, dialog.ReadRequest(options, nil))
+
+	ack := sip.NewRequest(sip.ACK, uri)
+	cseq := &sip.CSeqHeader{SeqNo: 101, MethodName: sip.ACK}
+	ack.AppendHeader(cseq)
+	require.ErrorIs(t, dialog.ReadAck(ack, nil), ErrDialogInvalidCseq)
+	assert.Equal(t, sip.DialogStateEstablished, dialog.LoadState())
+
+	cseq.SeqNo = 100
+	require.NoError(t, dialog.ReadAck(ack, nil))
+	assert.Equal(t, sip.DialogStateConfirmed, dialog.LoadState())
+	assert.EqualValues(t, 101, dialog.remoteCSeqNo.Load())
+}
+
 func TestDialogServerByeRequest(t *testing.T) {
 	ua, _ := NewUA()
 	defer ua.Close()

@@ -20,10 +20,10 @@ type DialogServerSession struct {
 	onClose func()
 }
 
-// ReadAck changes dialog state to confiremed
+// ReadAck confirms the dialog after receiving the ACK for its initial INVITE.
 func (s *DialogServerSession) ReadAck(req *sip.Request, tx sip.ServerTransaction) error {
-	// cseq must match to our last dialog cseq
-	if req.CSeq().SeqNo != s.remoteCSeqNo.Load() {
+	ackCSeq, inviteCSeq := req.CSeq(), s.InviteRequest.CSeq()
+	if ackCSeq == nil || inviteCSeq == nil || ackCSeq.SeqNo != inviteCSeq.SeqNo {
 		return ErrDialogInvalidCseq
 	}
 	s.setState(sip.DialogStateConfirmed)
