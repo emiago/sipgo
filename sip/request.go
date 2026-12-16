@@ -244,7 +244,9 @@ func newAckRequestNon2xx(inviteRequest *Request, inviteResponse *Response, body 
 	// 	The ACK MUST contain a single Via header field, and
 	//  this MUST be equal to the top Via header field of the original
 	//  request.
-	CopyHeaders("Via", inviteRequest, ackRequest)
+	if via := inviteRequest.Via(); via != nil {
+		ackRequest.AppendHeader(HeaderClone(via))
+	}
 
 	// If the INVITE request whose response is being acknowledged had Route
 	// header fields, those header fields MUST appear in the ACK to non-2xx response.
