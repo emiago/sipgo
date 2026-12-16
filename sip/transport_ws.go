@@ -277,7 +277,11 @@ func (t *TransportWS) readConnection(conn *WSConnection, laddr string, raddr str
 func (t *TransportWS) parseMessage(data []byte, src string, handler MessageHandler) error {
 	msg, err := t.parser.ParseSIP(data) //Very expensive operationParseSIP
 	if err != nil {
-		t.log.Error("failed to parse", "error", err, "data", string(data))
+		// Unparseable input is the background of an open SIP port and can
+		// carry credentials (an unparseable REGISTER still has its
+		// Authorization header), so keep it out of the Error log (#340).
+		t.log.Debug("failed to parse", "error", err, "src", src,
+			"bytes", len(data))
 		return err
 	}
 

@@ -230,7 +230,11 @@ func (t *TransportUDP) parseAndHandle(data []byte, src string, handler MessageHa
 
 	msg, err := t.parser.ParseSIP(data) //Very expensive operation
 	if err != nil {
-		t.log.Error("failed to parse", "data", string(data), "error", err)
+		// Unparseable input is the background of an open SIP port and can
+		// carry credentials (an unparseable REGISTER still has its
+		// Authorization header), so keep it out of the Error log (#340).
+		t.log.Debug("failed to parse", "error", err, "src", src,
+			"bytes", len(data))
 		return
 	}
 

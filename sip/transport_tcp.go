@@ -251,7 +251,11 @@ func (t *TransportTCP) parseStream(par *ParserStream, data []byte, src string, h
 		if err == ErrParseSipPartial {
 			return nil
 		}
-		t.log.Error("failed to parse", "error", err, "data", string(data))
+		// Unparseable input is the background of an open SIP port and can
+		// carry credentials (an unparseable REGISTER still has its
+		// Authorization header), so keep it out of the Error log (#340).
+		t.log.Debug("failed to parse", "error", err, "src", src,
+			"bytes", len(data))
 		return err
 	}
 	return nil
