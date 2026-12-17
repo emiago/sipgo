@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"sync"
 	"time"
 )
@@ -25,8 +26,9 @@ type TransportTCP struct {
 	// value disables the timeout.
 	ReadTimeout time.Duration
 
-	// WriteTimeout limits how long a TCP or TLS connection may block writing
-	// data. It is copied when the connection is created. A non-positive value
+	// WriteTimeout sets the TCP or TLS socket deadline relative to entry into
+	// Write. A queued write checks for expiry when it acquires the write lock.
+	// It is copied when the connection is created. A non-positive value
 	// disables the timeout.
 	WriteTimeout time.Duration
 
@@ -262,6 +264,7 @@ type TCPConnection struct {
 
 	readTimeout  time.Duration
 	writeTimeout time.Duration
+	writeMu      sync.Mutex
 
 	mu       sync.RWMutex
 	refcount int
@@ -320,17 +323,33 @@ func (c *TCPConnection) Read(b []byte) (n int, err error) {
 
 func (c *TCPConnection) Write(b []byte) (n int, err error) {
 	if c.writeTimeout > 0 {
-		if err := c.Conn.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
+		var started bool
+		n, err, started = c.writeWithDeadline(b, time.Now().Add(c.writeTimeout))
+		if !started {
 			return 0, err
 		}
+	} else {
+		n, err = c.Conn.Write(b)
 	}
 
-	// Some debug hook. TODO move to proper way
-	n, err = c.Conn.Write(b)
 	if SIPDebug {
 		logSIPWrite("TCP", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b[:n])
 	}
 	return n, err
+}
+
+func (c *TCPConnection) writeWithDeadline(b []byte, deadline time.Time) (n int, err error, started bool) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	if time.Until(deadline) <= 0 {
+		return 0, os.ErrDeadlineExceeded, false
+	}
+	if err := c.Conn.SetWriteDeadline(deadline); err != nil {
+		return 0, err, false
+	}
+	n, err = c.Conn.Write(b)
+	return n, err, true
 }
 
 func (c *TCPConnection) WriteMsg(msg Message) error {

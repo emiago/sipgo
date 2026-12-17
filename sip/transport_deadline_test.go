@@ -2,10 +2,14 @@ package sip
 
 import (
 	"errors"
+	"io"
 	"net"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestTransportTimeoutDefaultDisabled(t *testing.T) {
@@ -163,4 +167,79 @@ func requireDeadlineExceeded(t *testing.T, err error) {
 	if !errors.Is(err, os.ErrDeadlineExceeded) && !(errors.As(err, &netErr) && netErr.Timeout()) {
 		t.Fatalf("expected a deadline error, got %v", err)
 	}
+}
+
+type activeWriteProbe struct {
+	net.Conn
+	started   chan struct{}
+	active    atomic.Bool
+	deadlines atomic.Int32
+	rewrites  atomic.Int32
+	writes    atomic.Int32
+}
+
+func (c *activeWriteProbe) SetWriteDeadline(deadline time.Time) error {
+	c.deadlines.Add(1)
+	if c.active.Load() {
+		c.rewrites.Add(1)
+	}
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func (c *activeWriteProbe) Write(data []byte) (int, error) {
+	if c.writes.Add(1) == 1 {
+		c.active.Store(true)
+		defer c.active.Store(false)
+		close(c.started)
+	}
+	return c.Conn.Write(data)
+}
+
+func TestTCPSharedWriteDeadline(t *testing.T) {
+	local, peer := net.Pipe()
+	t.Cleanup(func() { _ = local.Close() })
+	t.Cleanup(func() { _ = peer.Close() })
+
+	probe := &activeWriteProbe{Conn: local, started: make(chan struct{})}
+	conn := (&TransportTCP{WriteTimeout: 200 * time.Millisecond}).newConnection(probe, 1)
+
+	first := make(chan error, 1)
+	go func() { first <- conn.WriteMsg(NewResponse(200, "OK")) }()
+	select {
+	case <-probe.started:
+	case <-time.After(time.Second):
+		t.Fatal("first write did not start")
+	}
+
+	// Start another writer only after the first has reached the blocked socket.
+	_ = conn.WriteMsg(NewResponse(486, "Busy Here"))
+	select {
+	case err := <-first:
+		requireDeadlineExceeded(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("active write did not finish")
+	}
+	if got := probe.rewrites.Load(); got != 0 {
+		t.Fatalf("a later writer replaced an active socket deadline %d time(s)", got)
+	}
+}
+
+func TestTCPExpiredWriteDoesNotTouchSocket(t *testing.T) {
+	local, peer := net.Pipe()
+	defer local.Close()
+	defer peer.Close()
+	go io.Copy(io.Discard, peer)
+
+	probe := &activeWriteProbe{Conn: local, started: make(chan struct{})}
+	conn := (&TransportTCP{WriteTimeout: time.Second}).newConnection(probe, 1)
+	n, err, started := conn.writeWithDeadline([]byte("expired"), time.Now().Add(-time.Second))
+	require.Zero(t, n)
+	require.False(t, started)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.Zero(t, probe.deadlines.Load())
+	require.Zero(t, probe.writes.Load())
+
+	n, err = conn.Write([]byte("next"))
+	require.NoError(t, err)
+	require.Equal(t, len("next"), n)
 }
