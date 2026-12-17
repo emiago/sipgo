@@ -2,6 +2,7 @@ package sip
 
 import (
 	"bytes"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -80,4 +81,43 @@ func readConnectionOverPipe(t *testing.T, want int, writes ...[]byte) []string {
 		}
 	}
 	return callIDs
+}
+
+// TestTCPConnectionSendsDoubleCRLFPing covers the sending half of RFC 5626
+// section 3.5.1 (#224): an idle TCP connection with a positive PingInterval
+// writes a double CRLF, which the peer answers with a single CRLF.
+func TestTCPConnectionSendsDoubleCRLFPing(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+
+	tr := &TransportTCP{PingInterval: 20 * time.Millisecond}
+	tr.init(NewParser())
+	c := tr.newConnection(client, 1)
+	defer c.Close()
+
+	require.NoError(t, server.SetReadDeadline(time.Now().Add(2*time.Second)))
+	buf := make([]byte, 4)
+	_, err := io.ReadFull(server, buf)
+	require.NoError(t, err)
+	require.Equal(t, "\r\n\r\n", string(buf))
+}
+
+// TestTCPConnectionPingDisabledByDefault keeps the keep-alive opt-in: without
+// a PingInterval an idle connection stays silent.
+func TestTCPConnectionPingDisabledByDefault(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+
+	tr := &TransportTCP{}
+	tr.init(NewParser())
+	c := tr.newConnection(client, 1)
+	defer c.Close()
+
+	require.NoError(t, server.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
+	buf := make([]byte, 4)
+	n, err := server.Read(buf)
+	require.Error(t, err)
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout(), "idle connection wrote %d bytes, want silence", n)
 }

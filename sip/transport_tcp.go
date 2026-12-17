@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,6 +31,14 @@ type TransportTCP struct {
 	// disables the timeout.
 	WriteTimeout time.Duration
 
+	// PingInterval, when positive, sends an RFC 5626 keep-alive (a double
+	// CRLF) on a TCP or TLS connection that has been idle for that long, so a
+	// NAT or a middlebox does not drop a connection that carries no requests
+	// (#224). The keep-alive is sent only when nothing was written within the
+	// interval, and the peer answers with a single CRLF. Zero, the default,
+	// disables it.
+	PingInterval time.Duration
+
 	pool *ConnectionPool
 
 	DialerCreate func(laddr net.Addr) net.Dialer
@@ -38,12 +47,17 @@ type TransportTCP struct {
 }
 
 func (t *TransportTCP) newConnection(conn net.Conn, refcount int) *TCPConnection {
-	return &TCPConnection{
+	c := &TCPConnection{
 		Conn:         conn,
 		readTimeout:  t.ReadTimeout,
 		writeTimeout: t.WriteTimeout,
+		pingInterval: t.PingInterval,
 		refcount:     refcount,
 	}
+	if c.pingInterval > 0 {
+		go c.pingLoop()
+	}
+	return c
 }
 
 func (t *TransportTCP) init(par *Parser) {
@@ -262,9 +276,54 @@ type TCPConnection struct {
 
 	readTimeout  time.Duration
 	writeTimeout time.Duration
+	pingInterval time.Duration
+
+	// lastWrite is the time of the last successful write, in unix nanos, read
+	// by pingLoop to decide whether the connection has been idle.
+	lastWrite atomic.Int64
+	// stop is closed once, when the connection is closed, so a ping loop does
+	// not write into a closed socket.
+	stop     chan struct{}
+	stopOnce sync.Once
 
 	mu       sync.RWMutex
 	refcount int
+}
+
+// stopPings ends the keep-alive loop, if one is running.
+func (c *TCPConnection) stopPings() {
+	c.stopOnce.Do(func() {
+		if c.stop != nil {
+			close(c.stop)
+		}
+	})
+}
+
+// pingLoop sends the RFC 5626 keep-alive on an idle connection (#224).
+//
+// Section 3.5.1: a client keeps a stream connection open by sending a double
+// CRLF when the connection carried no traffic for the keep-alive interval, and
+// the peer answers with a single CRLF. The read loop already answers such a
+// ping (see readConnection); this is the sending half.
+func (c *TCPConnection) pingLoop() {
+	ticker := time.NewTicker(c.pingInterval)
+	defer ticker.Stop()
+	ping := []byte("\r\n\r\n")
+	for {
+		select {
+		case <-c.stop:
+			return
+		case <-ticker.C:
+		}
+		if time.Since(time.Unix(0, c.lastWrite.Load())) < c.pingInterval {
+			continue // the connection carried traffic: the interval restarts
+		}
+		// A write error means the socket is gone; the read loop closes the
+		// connection, so there is nothing left to keep alive.
+		if _, err := c.Write(ping); err != nil {
+			return
+		}
+	}
 }
 
 func (c *TCPConnection) Ref(i int) int {
@@ -277,6 +336,7 @@ func (c *TCPConnection) Ref(i int) int {
 }
 
 func (c *TCPConnection) Close() error {
+	c.stopPings()
 	c.mu.Lock()
 	c.refcount = 0
 	c.mu.Unlock()
@@ -295,10 +355,12 @@ func (c *TCPConnection) TryClose() (int, error) {
 	}
 
 	if ref < 0 {
+		c.stopPings()
 		DefaultLogger().Warn("TCP ref went negative", "ip", c.LocalAddr().String(), "dst", c.RemoteAddr().String(), "ref", ref)
 		return 0, nil
 	}
 
+	c.stopPings()
 	DefaultLogger().Debug("TCP closing", "ip", c.LocalAddr().String(), "dst", c.RemoteAddr().String(), "ref", ref)
 	return ref, c.Conn.Close()
 }
@@ -327,6 +389,9 @@ func (c *TCPConnection) Write(b []byte) (n int, err error) {
 
 	// Some debug hook. TODO move to proper way
 	n, err = c.Conn.Write(b)
+	if err == nil {
+		c.lastWrite.Store(time.Now().UnixNano())
+	}
 	if SIPDebug {
 		logSIPWrite("TCP", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b[:n])
 	}
