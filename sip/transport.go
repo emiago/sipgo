@@ -2,6 +2,7 @@ package sip
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
 	"strconv"
 )
@@ -35,6 +36,17 @@ type transport interface {
 	GetConnection(addr string) Connection
 	CreateConnection(ctx context.Context, laddr Addr, raddr Addr, handler MessageHandler) (Connection, error)
 	Close() error
+}
+
+// abortStreamWrite closes a stream after a failed write. For TLS, close the
+// socket directly to avoid sending a close_notify alert on a damaged stream.
+// The caller must mark the stream aborted and hold its write lock through the
+// close so a later writer cannot append to a partial message or frame.
+func abortStreamWrite(conn net.Conn) {
+	if encrypted, ok := conn.(*tls.Conn); ok {
+		conn = encrypted.NetConn()
+	}
+	_ = conn.Close()
 }
 
 // TransportReadProps describes the transport read connection properties
