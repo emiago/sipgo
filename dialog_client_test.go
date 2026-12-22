@@ -45,6 +45,18 @@ func TestDialogClientRequestRecordRouteHeaders(t *testing.T) {
 	// assert.Equal(t, "localhost:5060", invite.Source())
 	assert.Equal(t, "localhost:5060", invite.Destination())
 
+	t.Run("InvalidRoute", func(t *testing.T) {
+		resp := sip.NewResponseFromRequest(invite, 200, "OK", nil)
+		resp.AppendHeader(sip.NewHeader("Record-Route", "<sip:a[b>"))
+		s := DialogClientSession{
+			UA:     &DialogUA{Client: client},
+			Dialog: Dialog{InviteRequest: invite, InviteResponse: resp},
+		}
+
+		ack := sip.NewRequest(sip.ACK, invite.Recipient)
+		require.ErrorContains(t, s.WriteAck(context.Background(), ack), "invalid topmost Route header")
+	})
+
 	t.Run("LooseRouting", func(t *testing.T) {
 
 		resp := sip.NewResponseFromRequest(invite, 200, "OK", nil)
