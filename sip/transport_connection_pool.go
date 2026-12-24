@@ -52,7 +52,19 @@ func (p *ConnectionPool) init() {
 	p.m = make(map[string]Connection)
 }
 
+var errConnRetired = errors.New("connection retired before it was referenced")
+
+// addSingleflight retries once if a shared connection was retired before this
+// caller referenced it. A connection that retires again is not retried.
 func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByLocalAddr bool, do func() (Connection, error)) (Connection, error) {
+	c, err := p.reuseOrDial(raddr, laddr, reuse, reuseByLocalAddr, do)
+	if errors.Is(err, errConnRetired) {
+		c, err = p.reuseOrDial(raddr, laddr, reuse, reuseByLocalAddr, do)
+	}
+	return c, err
+}
+
+func (p *ConnectionPool) reuseOrDial(raddr Addr, laddr Addr, reuse, reuseByLocalAddr bool, do func() (Connection, error)) (Connection, error) {
 	a := raddr.String()
 
 	if laddr.Port > 0 || reuse {
@@ -89,7 +101,10 @@ func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByL
 			return nil, err
 		}
 		c := conn.(Connection)
-		c.Ref(1)
+		if !acquire(c) {
+			p.deleteExact(a, c)
+			return nil, errConnRetired
+		}
 		return c, nil
 	}
 
@@ -136,8 +151,20 @@ func (p *ConnectionPool) Get(a string) (c Connection) {
 	if c == nil {
 		return nil
 	}
-	c.Ref(1)
+	if !acquire(c) {
+		p.deleteExact(a, c) // retired
+		return nil
+	}
 	return c
+}
+
+// acquire takes a reference on c. It fails only for a retired connection.
+func acquire(c Connection) bool {
+	if r, ok := c.(interface{ tryRef() bool }); ok {
+		return r.tryRef()
+	}
+	c.Ref(1)
+	return true
 }
 
 func (p *ConnectionPool) getUnref(a string) (c Connection) {
