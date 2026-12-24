@@ -251,6 +251,14 @@ func (l *TransportLayer) handleMessage(msg Message) {
 	}
 }
 
+// PrepareUDP registers a bound UDP listener in the connection pool before
+// ServeUDP starts reading it, so a request sent as soon as the caller's ready
+// signal fires reuses this listener instead of binding its address again
+// (#367). ServeUDP then reads the same connection.
+func (l *TransportLayer) PrepareUDP(c net.PacketConn) {
+	l.udp.Prepare(c)
+}
+
 // ServeUDP will listen on udp connection
 func (l *TransportLayer) ServeUDP(c net.PacketConn) error {
 	_, port, err := ParseAddr(c.LocalAddr().String())
