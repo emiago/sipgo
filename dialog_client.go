@@ -221,6 +221,15 @@ type AnswerOptions struct {
 	Password string
 }
 
+// CancelHeaders carries custom headers for an automatically generated CANCEL request.
+type CancelHeaders struct {
+	Headers []sip.Header
+}
+
+func (h CancelHeaders) Error() string {
+	return "SIP CANCEL custom headers"
+}
+
 var (
 	WaitAnswerForceCancelErr = errors.New("Context cancel forced")
 )
@@ -351,7 +360,11 @@ func (s *DialogClientSession) inviteCancel(ctx context.Context, tx sip.ClientTra
 		}
 	}
 
-	cancelReq := newCancelRequest(s.InviteRequest)
+	var cancelHeaders []sip.Header
+	if headers, ok := context.Cause(ctx).(CancelHeaders); ok {
+		cancelHeaders = headers.Headers
+	}
+	cancelReq := newCancelRequest(s.InviteRequest, cancelHeaders...)
 	res, err := s.Do(context.Background(), cancelReq) // Cancel should grab same connection underhood
 	if err != nil {
 		return err
@@ -495,11 +508,11 @@ func newAckRequestUAC(inviteRequest *sip.Request, inviteResponse *sip.Response, 
 	ackRequest.SipVersion = inviteRequest.SipVersion
 
 	// ACK to 2xx response should not copy over Route header(s) from original INVITE request.
-	// Instead the ACK should include Route header(s) derived from reversing the order of 
-	// Record-Route header(s) in the 2xx response. 
+	// Instead the ACK should include Route header(s) derived from reversing the order of
+	// Record-Route header(s) in the 2xx response.
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.1.2
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.2.1.1
-	
+
 	if h := inviteRequest.From(); h != nil {
 		ackRequest.AppendHeader(sip.HeaderClone(h))
 	}
@@ -560,9 +573,9 @@ func newByeRequestUAC(inviteRequest *sip.Request, inviteResponse *sip.Response, 
 	)
 	byeRequest.SipVersion = inviteRequest.SipVersion
 
-	// For the UAC side, the Route header field(s) in the BYE request are constructed from reversing the order 
+	// For the UAC side, the Route header field(s) in the BYE request are constructed from reversing the order
 	// of Record-Route header field(s) in the dialogue-establishing INVITE response such as a 2xx response.
-	// For the UAS side, the dialog route set is the list of Record-Route header fields from the 
+	// For the UAS side, the dialog route set is the list of Record-Route header fields from the
 	// dialogue-establishing INVITE request, taken in the same order.
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.1.1
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.1.2
@@ -594,7 +607,7 @@ func newByeRequestUAC(inviteRequest *sip.Request, inviteResponse *sip.Response, 
 	return byeRequest
 }
 
-func newCancelRequest(inviteRequest *sip.Request) *sip.Request {
+func newCancelRequest(inviteRequest *sip.Request, headers ...sip.Header) *sip.Request {
 	cancelReq := sip.NewRequest(sip.CANCEL, inviteRequest.Recipient)
 	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.Via())) // Cancel request must match invite TOP via and only have that Via
 	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.From()))
@@ -604,6 +617,11 @@ func newCancelRequest(inviteRequest *sip.Request) *sip.Request {
 		cancelReq.AppendHeader(&sip.CSeqHeader{SeqNo: cseq.SeqNo, MethodName: sip.CANCEL})
 	}
 	sip.CopyHeaders("Route", inviteRequest, cancelReq)
+	for _, header := range headers {
+		if header != nil {
+			cancelReq.AppendHeader(header)
+		}
+	}
 	cancelReq.SetSource(inviteRequest.Source())
 	cancelReq.Laddr = inviteRequest.Laddr
 	return cancelReq
