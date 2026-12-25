@@ -96,7 +96,8 @@ func TestTransportLayerClosing(t *testing.T) {
 
 			tp.Close()
 			c := conn.(*UDPConnection)
-			require.Error(t, c.Close(), "It is not closed already")
+			require.ErrorIs(t, c.PacketConn.SetDeadline(time.Time{}), net.ErrClosed)
+			require.NoError(t, c.Close(), "repeated close should be a no-op")
 		})
 	}
 }
