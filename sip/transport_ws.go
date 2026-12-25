@@ -346,11 +346,16 @@ type WSConnection struct {
 
 	mu       sync.RWMutex
 	refcount int
+	closed   bool
 	writeMu  sync.Mutex
 }
 
 func (c *WSConnection) Ref(i int) int {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0
+	}
 	c.refcount += i
 	ref := c.refcount
 	c.mu.Unlock()
@@ -361,6 +366,11 @@ func (c *WSConnection) Ref(i int) int {
 
 func (c *WSConnection) Close() error {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
 	c.refcount = 0
 	c.mu.Unlock()
 	DefaultLogger().Debug("WS doing hard close", "ip", c.RemoteAddr().String())
@@ -369,20 +379,20 @@ func (c *WSConnection) Close() error {
 
 func (c *WSConnection) TryClose() (int, error) {
 	c.mu.Lock()
-	c.refcount--
-	ref := c.refcount
-	c.mu.Unlock()
-	DefaultLogger().Debug("WS reference decrement", "ip", c.RemoteAddr().String(), "ref", ref)
-	if ref > 0 {
-		return ref, nil
-	}
-
-	if ref < 0 {
-		DefaultLogger().Warn("WS ref went negative", "ip", c.RemoteAddr().String(), "ref", ref)
+	// A forced pool close may have already retired the reader's reference.
+	if c.closed || c.refcount == 0 {
+		c.mu.Unlock()
 		return 0, nil
 	}
-	DefaultLogger().Debug("WS closing", "ip", c.RemoteAddr().String(), "ref", ref)
-	return ref, c.Conn.Close()
+	c.refcount--
+	ref := c.refcount
+	if ref > 0 {
+		c.mu.Unlock()
+		return ref, nil
+	}
+	c.closed = true
+	c.mu.Unlock()
+	return 0, c.Conn.Close()
 }
 
 func (c *WSConnection) Read(b []byte) (n int, err error) {

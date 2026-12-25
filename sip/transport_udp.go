@@ -247,10 +247,16 @@ type UDPConnection struct {
 
 	mu       sync.RWMutex
 	refcount int
+	closed   bool
 }
 
 func (c *UDPConnection) close() error {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
 	c.refcount = 0
 	c.mu.Unlock()
 
@@ -269,6 +275,10 @@ func (c *UDPConnection) LocalAddr() net.Addr {
 
 func (c *UDPConnection) Ref(i int) int {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0
+	}
 	c.refcount += i
 	ref := c.refcount
 	c.mu.Unlock()
@@ -281,26 +291,20 @@ func (c *UDPConnection) Close() error {
 
 func (c *UDPConnection) TryClose() (int, error) {
 	c.mu.Lock()
-	c.refcount--
-	ref := c.refcount
-	c.mu.Unlock()
-
-	if c.Listener {
-		// Listeners must be closed manually or by forcing error
-		return ref, nil
-	}
-
-	DefaultLogger().Debug("UDP reference decrement", "src", c.LocalAddr().String(), "ref", ref)
-	if ref > 0 {
-		return ref, nil
-	}
-
-	if ref < 0 {
-		DefaultLogger().Warn("UDP ref went negative on try close", "src", c.LocalAddr().String(), "ref", ref)
+	// A forced pool close may have already retired the reader's reference.
+	if c.closed || c.refcount == 0 {
+		c.mu.Unlock()
 		return 0, nil
 	}
-
-	return ref, c.close()
+	c.refcount--
+	ref := c.refcount
+	if ref > 0 || c.Listener {
+		c.mu.Unlock()
+		return ref, nil
+	}
+	c.closed = true
+	c.mu.Unlock()
+	return 0, c.PacketConn.Close()
 }
 
 func (c *UDPConnection) ReadFrom(b []byte) (n int, addr net.Addr, err error) {

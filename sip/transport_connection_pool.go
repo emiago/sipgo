@@ -89,7 +89,9 @@ func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByL
 			return nil, err
 		}
 		c := conn.(Connection)
-		c.Ref(1)
+		if c.Ref(1) == 0 {
+			return nil, net.ErrClosed
+		}
 		return c, nil
 	}
 
@@ -99,8 +101,8 @@ func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByL
 		return nil, err
 	}
 
-	if c.Ref(0) < 1 {
-		c.Ref(1) // Make 1 reference count by default
+	if c.Ref(0) < 1 && c.Ref(1) == 0 {
+		return nil, net.ErrClosed
 	}
 	p.mu.Lock()
 	p.m[a] = c
@@ -112,15 +114,13 @@ func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByL
 }
 
 func (p *ConnectionPool) Add(a string, c Connection) {
-	// TODO how about multi connection support for same remote address
-	// We can then check ref count
-
-	if c.Ref(0) < 1 {
-		c.Ref(1) // Make 1 reference count by default
-	}
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	// A retiring reader must not replace its successor with a closed socket.
+	if c.Ref(0) < 1 && c.Ref(1) == 0 {
+		return
+	}
 	p.m[a] = c
-	p.mu.Unlock()
 }
 
 // Getting connection pool increases reference
@@ -136,7 +136,9 @@ func (p *ConnectionPool) Get(a string) (c Connection) {
 	if c == nil {
 		return nil
 	}
-	c.Ref(1)
+	if c.Ref(1) == 0 {
+		return nil
+	}
 	return c
 }
 
@@ -156,7 +158,10 @@ func (p *ConnectionPool) CloseAndDelete(c Connection, addr string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.deleteIfCurrentLocked(addr, c)
-	ref, _ := c.TryClose() // Be nice. Saves from double closing
+	ref, err := c.TryClose()
+	if err != nil {
+		return err
+	}
 	if ref > 0 {
 		return c.Close()
 	}
