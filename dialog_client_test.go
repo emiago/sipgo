@@ -55,6 +55,9 @@ func TestDialogClientRequestRecordRouteHeaders(t *testing.T) {
 
 		ack := sip.NewRequest(sip.ACK, invite.Recipient)
 		require.ErrorContains(t, s.WriteAck(context.Background(), ack), "invalid topmost Route header")
+		req := sip.NewRequest(sip.BYE, invite.Recipient)
+		_, err := s.TransactionRequest(context.Background(), req)
+		require.ErrorContains(t, err, "invalid topmost Route header")
 	})
 
 	t.Run("LooseRouting", func(t *testing.T) {
