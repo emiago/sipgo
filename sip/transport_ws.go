@@ -159,16 +159,26 @@ func (t *TransportWS) Serve(l net.Listener, handler MessageHandler) error {
 
 		log.Debug("New connection accept", "addr", raddr)
 
-		_, err = u.Upgrade(conn)
-		if err != nil {
-			log.Error("Fail to upgrade", "error", err)
-			if err := conn.Close(); err != nil {
-				log.Error("Closing connection failed", "error", err)
+		// A slow TLS or WebSocket handshake must not block further accepts.
+		go func() {
+			err := conn.SetDeadline(time.Now().Add(10 * time.Second))
+			if err == nil {
+				_, err = u.Upgrade(conn)
 			}
-			continue
-		}
+			if err == nil {
+				// Established connections use their own frame timeouts.
+				err = conn.SetDeadline(time.Time{})
+			}
+			if err != nil {
+				log.Error("Fail to upgrade", "error", err)
+				if err := conn.Close(); err != nil {
+					log.Error("Closing connection failed", "error", err)
+				}
+				return
+			}
 
-		t.initConnection(conn, raddr, false, handler)
+			t.initConnection(conn, raddr, false, handler)
+		}()
 	}
 }
 
@@ -178,9 +188,8 @@ func (t *TransportWS) initConnection(conn net.Conn, raddr string, clientSide boo
 	laddr := conn.LocalAddr().String()
 	t.log.Debug("New WS connection", "raddr", raddr)
 	c := t.newConnection(conn, 1+TransportIdleConnection, clientSide)
-	t.pool.Add(laddr, c)
 	t.pool.Add(raddr, c)
-	go t.readConnection(c, laddr, raddr, handler)
+	t.readConnection(c, laddr, raddr, handler)
 	return c
 }
 
@@ -190,7 +199,6 @@ func (t *TransportWS) readConnection(conn *WSConnection, laddr string, raddr str
 	buf := make([]byte, TransportBufferReadSize)
 	// defer conn.Close()
 	// defer t.pool.Del(raddr)
-	defer t.pool.deleteExact(laddr, conn)
 	defer func() {
 		if err := t.pool.CloseAndDelete(conn, raddr); err != nil {
 			t.log.Warn("connection pool not clean cleanup", "error", err)
@@ -269,7 +277,7 @@ func (t *TransportWS) readConnection(conn *WSConnection, laddr string, raddr str
 func (t *TransportWS) parseMessage(data []byte, src string, handler MessageHandler) error {
 	msg, err := t.parser.ParseSIP(data) //Very expensive operationParseSIP
 	if err != nil {
-		t.log.Error("failed to parse", "error", err, "data", string(data))
+		t.log.Debug("failed to parse", "error", err, "data", string(data))
 		return err
 	}
 
@@ -288,7 +296,7 @@ func (t *TransportWS) GetConnection(addr string) Connection {
 }
 
 func (t *TransportWS) CreateConnection(ctx context.Context, laddr Addr, raddr Addr, handler MessageHandler) (Connection, error) {
-	conn, err := t.pool.addSingleflight(raddr, laddr, t.connectionReuse, func() (Connection, error) {
+	conn, err := t.pool.addSingleflight(raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
 		var tladdr *net.TCPAddr = nil
 		if laddr.IP != nil {
 			tladdr = &net.TCPAddr{
@@ -390,6 +398,21 @@ func (c *WSConnection) Read(b []byte) (n int, err error) {
 	}
 	reader := wsutil.NewReader(c.Conn, state)
 	reader.MaxFrameSize = int64(ParseMaxMessageLength)
+	handleControl := func(header ws.Header, src io.Reader) error {
+		if header.OpCode == ws.OpClose {
+			return net.ErrClosed
+		}
+		data := make([]byte, header.Length)
+		if _, err := io.ReadFull(src, data); err != nil {
+			return err
+		}
+		if header.OpCode == ws.OpPing {
+			_, err := c.writeFrame(ws.OpPong, data)
+			return err
+		}
+		return nil
+	}
+	reader.OnIntermediate = handleControl
 	for {
 		header, err := reader.NextFrame()
 		if err != nil {
@@ -405,8 +428,11 @@ func (c *WSConnection) Read(b []byte) (n int, err error) {
 		}
 
 		if header.OpCode.IsControl() {
-			if header.OpCode == ws.OpClose {
-				return n, net.ErrClosed
+			// NextFrame already handles control frames within fragmented messages.
+			if !reader.State.Fragmented() {
+				if err := handleControl(header, reader); err != nil {
+					return n, err
+				}
 			}
 			continue
 		}
@@ -418,7 +444,7 @@ func (c *WSConnection) Read(b []byte) (n int, err error) {
 		// 	continue
 		// }
 
-		if header.OpCode&ws.OpText == 0 {
+		if header.OpCode != ws.OpText && header.OpCode != ws.OpContinuation {
 			if err := reader.Discard(); err != nil {
 				return 0, err
 			}
@@ -428,19 +454,9 @@ func (c *WSConnection) Read(b []byte) (n int, err error) {
 		data := make([]byte, header.Length)
 
 		// Read until
-		_, err = io.ReadFull(c.Conn, data)
+		_, err = io.ReadFull(reader, data)
 		if err != nil {
 			return n, err
-		}
-
-		// if header.OpCode == ws.OpPing {
-		// 	f := ws.NewPongFrame(data)
-		// 	ws.WriteFrame(c.Conn, f)
-		// 	continue
-		// }
-
-		if header.Masked {
-			ws.Cipher(data, header.Mask, 0)
 		}
 
 		// header.Masked = false
@@ -459,6 +475,10 @@ func (c *WSConnection) Read(b []byte) (n int, err error) {
 }
 
 func (c *WSConnection) Write(b []byte) (n int, err error) {
+	return c.writeFrame(ws.OpText, b)
+}
+
+func (c *WSConnection) writeFrame(op ws.OpCode, b []byte) (n int, err error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
@@ -468,11 +488,11 @@ func (c *WSConnection) Write(b []byte) (n int, err error) {
 		}
 	}
 
-	if SIPDebug {
+	if SIPDebug && op == ws.OpText {
 		logSIPWrite("WS", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b)
 	}
 
-	fs := ws.NewFrame(ws.OpText, true, b)
+	fs := ws.NewFrame(op, true, b)
 	if c.clientSide {
 		fs = ws.MaskFrameInPlace(fs)
 	}

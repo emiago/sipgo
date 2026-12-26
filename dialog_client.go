@@ -86,7 +86,9 @@ func (s *DialogClientSession) TransactionRequestWithOptions(ctx context.Context,
 	}
 	// Keep only a destination set by the caller.
 	destination := req.MessageData.Destination()
-	s.buildReq(req)
+	if err := s.buildReq(req); err != nil {
+		return nil, err
+	}
 	applyDialogRequestOptions(req, destination, options)
 
 	// Passing option to avoid CSEQ apply
@@ -94,7 +96,9 @@ func (s *DialogClientSession) TransactionRequestWithOptions(ctx context.Context,
 }
 
 func (s *DialogClientSession) WriteRequest(req *sip.Request) error {
-	s.buildReq(req)
+	if err := s.buildReq(req); err != nil {
+		return err
+	}
 	return s.UA.Client.WriteRequest(req, s.requestValidate)
 }
 
@@ -109,7 +113,27 @@ func (s *DialogClientSession) requestValidate(c *Client, req *sip.Request) error
 	return nil
 }
 
-func (s *DialogClientSession) buildReq(req *sip.Request) {
+func (s *DialogClientSession) buildReq(req *sip.Request) error {
+	if s.InviteResponse != nil {
+		routes := s.InviteResponse.GetHeaders("record-route")
+		if len(routes) > 0 {
+			// Reverse the Record-Route order for the UAC (RFC 3261 §12.1.2).
+			for i := len(routes) - 1; i >= 0; i-- {
+				req.AppendHeader(sip.NewHeader("Route", routes[i].Value()))
+			}
+
+			route := req.Route()
+			if route == nil {
+				return errors.New("invalid topmost Route header in dialog request")
+			}
+			if !route.Address.UriParams.Has("lr") {
+				req.Recipient = route.Address
+			}
+		} else if s.UA.RewriteContact {
+			req.SetDestination(s.InviteResponse.Source())
+		}
+	}
+
 	// Keep any request inside dialog
 	// var mustHaveHeaders []sip.Header = nil
 	mustHaveHeaders := make([]sip.Header, 0, 5)
@@ -142,44 +166,17 @@ func (s *DialogClientSession) buildReq(req *sip.Request) {
 		req.PrependHeader(mustHaveHeaders...)
 	}
 
-	// For safety make sure we are starting with our last dialog cseq num
-	cseq.SeqNo = s.lastCSeqNo.Load()
-
-	if !req.IsAck() && !req.IsCancel() {
-		// Do cseq increment within dialog
-		cseq.SeqNo++
-	}
-
-	// Check record route header
-	if s.InviteResponse != nil {
-		hdrs := s.InviteResponse.GetHeaders("record-route")
-		// More on
-		// https://datatracker.ietf.org/doc/html/rfc3261#section-16.12.1.1
-		if len(hdrs) > 0 {
-			for i := len(hdrs) - 1; i >= 0; i-- {
-				// We need to put record-route as recipient in case of strict routing
-				recordRoute := hdrs[i]
-				req.AppendHeader(sip.NewHeader("Route", recordRoute.Value()))
-			}
-
-			// Now check top most route header with lazy header parsing
-			rh := req.Route()
-			if !rh.Address.UriParams.Has("lr") {
-				// this is strict routing
-				req.Recipient = rh.Address
-			}
-		} else if s.UA.RewriteContact {
-			req.SetDestination(s.InviteResponse.Source())
-		}
-	}
-
 	if h := req.Contact(); h == nil {
 		req.AppendHeader(sip.HeaderClone(&s.UA.ContactHDR))
 	}
 
-	s.lastCSeqNo.Store(cseq.SeqNo)
+	// ACK and CANCEL reuse the sequence number of the request they refer to.
+	if !req.IsAck() && !req.IsCancel() {
+		cseq.SeqNo = s.lastCSeqNo.Add(1)
+	}
 	// Make sure transport matches original invite
 	req.SetTransport(s.InviteRequest.Transport())
+	return nil
 }
 
 // Close must be always called in order to cleanup some internal resources
@@ -410,6 +407,8 @@ func (s *DialogClientSession) Ack(ctx context.Context) error {
 	return s.WriteAck(ctx, ack)
 }
 
+// WriteAck sends the ACK for the session's initial INVITE. If ack has no CSeq,
+// it uses the sequence number of that INVITE.
 func (s *DialogClientSession) WriteAck(ctx context.Context, ack *sip.Request) error {
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-13.2.2.4
 	//
@@ -418,7 +417,9 @@ func (s *DialogClientSession) WriteAck(ctx context.Context, ack *sip.Request) er
 	// request is passed to the transport layer directly for transmission,
 	// rather than a client transaction.  This is because the UAC core
 	// handles retransmissions of the ACK, not the transaction layer.
-	s.buildReq(ack)
+	if err := s.buildReq(ack); err != nil {
+		return err
+	}
 	if err := s.requestValidate(s.UA.Client, ack); err != nil {
 		return err
 	}
@@ -620,6 +621,9 @@ func newCancelRequest(inviteRequest *sip.Request) *sip.Request {
 	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.From()))
 	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.To()))
 	cancelReq.AppendHeader(sip.HeaderClone(inviteRequest.CallID()))
+	if cseq := inviteRequest.CSeq(); cseq != nil {
+		cancelReq.AppendHeader(&sip.CSeqHeader{SeqNo: cseq.SeqNo, MethodName: sip.CANCEL})
+	}
 	sip.CopyHeaders("Route", inviteRequest, cancelReq)
 	cancelReq.SetSource(inviteRequest.Source())
 	cancelReq.Laddr = inviteRequest.Laddr
