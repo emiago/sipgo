@@ -43,7 +43,7 @@ func (t *TransportUDP) Network() string {
 }
 
 func (t *TransportUDP) Close() error {
-	return t.pool.Clear()
+	return t.pool.close()
 	// Closing listeners is caller thing.
 }
 

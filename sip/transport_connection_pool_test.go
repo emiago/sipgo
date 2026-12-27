@@ -1,12 +1,44 @@
 package sip
 
 import (
+	"errors"
 	"net"
 	"sync"
 	"testing"
 
 	"github.com/emiago/sipgo/fakes"
 )
+
+func TestUDPCreateConnectionAfterClose(t *testing.T) {
+	var transport TransportUDP
+	transport.init(NewParser())
+	if err := transport.Close(); err != nil {
+		t.Fatal(err)
+	}
+	remote := Addr{IP: net.IPv4(127, 0, 0, 1), Port: 5060}
+	conn, err := transport.CreateConnection(t.Context(), Addr{}, remote, nil)
+	if conn != nil {
+		conn.Close()
+	}
+	if !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("got %v, want net.ErrClosed", err)
+	}
+}
+
+func TestConnectionPoolCloseDuringDial(t *testing.T) {
+	for _, reuse := range []bool{false, true} {
+		var transport TransportUDP
+		transport.init(NewParser())
+		conn := poolTestConnection()
+		conn.Ref(2)
+		_, err := transport.pool.addSingleflight(Addr{}, Addr{}, reuse, false, func() (Connection, error) {
+			return conn, transport.Close()
+		})
+		if !errors.Is(err, net.ErrClosed) || transport.pool.Size() != 0 || conn.Ref(0) != 0 {
+			t.Fatalf("reuse=%t: got err=%v, size=%d, refs=%d", reuse, err, transport.pool.Size(), conn.Ref(0))
+		}
+	}
+}
 
 func TestConnectionPool(t *testing.T) {
 	pool := newConnectionPool()

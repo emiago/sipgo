@@ -118,7 +118,7 @@ func (t *TransportWS) Network() string {
 }
 
 func (t *TransportWS) Close() error {
-	return t.pool.Clear()
+	return t.pool.close()
 }
 
 // Serve is direct way to provide conn on which this worker will listen

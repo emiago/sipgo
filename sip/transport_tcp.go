@@ -74,7 +74,7 @@ func (t *TransportTCP) Network() string {
 
 func (t *TransportTCP) Close() error {
 	// return t.connections.Done()
-	return t.pool.Clear()
+	return t.pool.close()
 }
 
 // Serve is direct way to provide conn on which this worker will listen
