@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/singleflight"
 )
@@ -37,9 +38,10 @@ var bufPool = sync.Pool{
 // sockets can also index by local address. Obtain the live pool through TransportLayer.Pool.
 type ConnectionPool struct {
 	// TODO consider sync.Map way with atomic checks to reduce mutex contention
-	mu sync.RWMutex
-	m  map[string]Connection
-	sf singleflight.Group
+	mu     sync.RWMutex
+	m      map[string]Connection
+	sf     singleflight.Group
+	closed atomic.Bool
 }
 
 func newConnectionPool() *ConnectionPool {
@@ -53,6 +55,9 @@ func (p *ConnectionPool) init() {
 }
 
 func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByLocalAddr bool, do func() (Connection, error)) (Connection, error) {
+	if p.closed.Load() {
+		return nil, net.ErrClosed
+	}
 	a := raddr.String()
 
 	if laddr.Port > 0 || reuse {
@@ -76,14 +81,7 @@ func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByL
 			// Singleflight will return cached so we need todo this
 			c.Ref(-1)
 
-			p.mu.Lock()
-			defer p.mu.Unlock()
-
-			p.m[a] = c
-			if reuseByLocalAddr {
-				p.m[c.LocalAddr().String()] = c
-			}
-			return c, nil
+			return p.storeDialed(a, c, reuseByLocalAddr)
 		})
 		if err != nil {
 			return nil, err
@@ -102,7 +100,16 @@ func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByL
 	if c.Ref(0) < 1 {
 		c.Ref(1) // Make 1 reference count by default
 	}
+	return p.storeDialed(a, c, reuseByLocalAddr)
+}
+
+func (p *ConnectionPool) storeDialed(a string, c Connection, reuseByLocalAddr bool) (Connection, error) {
 	p.mu.Lock()
+	if p.closed.Load() {
+		p.mu.Unlock()
+		c.Close()
+		return nil, net.ErrClosed
+	}
 	p.m[a] = c
 	if reuseByLocalAddr {
 		p.m[c.LocalAddr().String()] = c
@@ -198,6 +205,11 @@ func (p *ConnectionPool) deleteIfCurrentLocked(addr string, c Connection) {
 	if p.m[addr] == c {
 		delete(p.m, addr)
 	}
+}
+
+func (p *ConnectionPool) close() error {
+	p.closed.Store(true)
+	return p.Clear()
 }
 
 // Clear will clear all connection from pool and close them
