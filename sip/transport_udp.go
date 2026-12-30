@@ -130,17 +130,8 @@ func (t *TransportUDP) readListenerConnection(conn *UDPConnection, laddr string,
 	}()
 	defer t.log.Debug("Read listener connection stopped", "laddr", laddr)
 
-	var lastRaddr string
-	// NOTE: consider to refactor, but for cleanup
-	// We are reusing UDP listener as dial connection
-	acceptedAddr := make(map[string]struct{})
-	defer func() {
-		addrs := make([]string, 0, len(acceptedAddr))
-		for addr := range acceptedAddr {
-			addrs = append(addrs, addr)
-		}
-		t.pool.deleteExactN(addrs, conn)
-	}()
+	// Keep the pool as the single source index so evicted peers can be reclaimed.
+	defer t.pool.deleteConnectionEntries(conn)
 
 	for {
 		num, raddr, err := conn.ReadFrom(buf)
@@ -178,15 +169,11 @@ func (t *TransportUDP) readListenerConnection(conn *UDPConnection, laddr string,
 			data = filtered
 		}
 
-		if lastRaddr != rastr {
-			// In most cases we are in single connection mode so no need to keep adding in pool
-			// In case of server and multiple UDP listeners, this makes sure right one is used
-			t.pool.Add(rastr, conn)
-			acceptedAddr[rastr] = struct{}{}
-		}
+		// Ensure the source remains bound to this listener after pool eviction
+		// and across multiple UDP listeners.
+		t.pool.Add(rastr, conn)
 
 		t.parseAndHandle(data, rastr, handler)
-		lastRaddr = rastr
 	}
 }
 

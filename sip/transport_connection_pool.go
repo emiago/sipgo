@@ -118,6 +118,13 @@ func (p *ConnectionPool) Add(a string, c Connection) {
 	if c.Ref(0) < 1 {
 		c.Ref(1) // Make 1 reference count by default
 	}
+	// Fast path avoids taking the write lock on every UDP packet from the same peer.
+	p.mu.RLock()
+	same := p.m[a] == c
+	p.mu.RUnlock()
+	if same {
+		return
+	}
 	p.mu.Lock()
 	p.m[a] = c
 	p.mu.Unlock()
@@ -185,11 +192,15 @@ func (p *ConnectionPool) deleteExact(addr string, c Connection) {
 	p.deleteIfCurrentLocked(addr, c)
 }
 
-func (p *ConnectionPool) deleteExactN(addrs []string, c Connection) {
+// deleteConnectionEntries removes all pool entries still pointing to c while
+// preserving addresses that have been taken over by a replacement connection.
+func (p *ConnectionPool) deleteConnectionEntries(c Connection) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, addr := range addrs {
-		p.deleteIfCurrentLocked(addr, c)
+	for addr, current := range p.m {
+		if current == c {
+			delete(p.m, addr)
+		}
 	}
 }
 
