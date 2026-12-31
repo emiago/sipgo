@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/emiago/sipgo/fakes"
@@ -240,4 +241,59 @@ func TestDialogServer2xxRetransmission(t *testing.T) {
 	// We must have at least 2 responses
 	resps := tx.Result()
 	require.Len(t, resps, 2)
+}
+
+// timedServerTx records when each response was sent.
+type timedServerTx struct {
+	*siptest.ServerTxRecorder
+	start time.Time
+	sent  []time.Duration
+}
+
+func (tx *timedServerTx) Respond(res *sip.Response) error {
+	err := tx.ServerTxRecorder.Respond(res)
+	if err == nil {
+		tx.sent = append(tx.sent, time.Since(tx.start))
+	}
+	return err
+}
+
+func TestDialogServer2xxRetransmissionInterval(t *testing.T) {
+	// https://datatracker.ietf.org/doc/html/rfc3261#section-13.3.1.4
+	// Time is faked, so this runs with default T1 and T2 without waiting.
+	synctest.Test(t, func(t *testing.T) {
+		ua, _ := NewUA()
+		defer ua.Close()
+		cli, _ := NewClient(ua)
+		dialogSrv := NewDialogServerCache(cli, sip.ContactHeader{
+			Address: sip.Uri{User: "test", Host: "127.0.0.200", Port: 5099},
+		})
+
+		invite, _, _ := createTestInvite(t, "sip:uas@127.0.0.1", "udp", "127.0.0.1:5090")
+		invite.AppendHeader(&sip.ContactHeader{Address: sip.Uri{Host: "uas", Port: 1234}})
+
+		tx := &timedServerTx{ServerTxRecorder: siptest.NewServerTxRecorder(invite), start: time.Now()}
+		defer tx.Terminate()
+		d, err := dialogSrv.ReadInvite(invite, tx)
+		require.NoError(t, err)
+
+		res200 := sip.NewResponseFromRequest(d.InviteRequest, 200, "OK", nil)
+		ack := newAckRequestUAC(d.InviteRequest, res200, nil)
+		go func() {
+			time.Sleep(32 * sip.T1)
+			d.ReadAck(ack, tx)
+		}()
+		require.NoError(t, d.WriteResponse(res200))
+
+		// Interval starts at T1 and doubles until it reaches T2
+		require.Equal(t, []time.Duration{
+			0,
+			sip.T1,
+			3 * sip.T1,
+			7 * sip.T1,
+			7*sip.T1 + sip.T2,
+			7*sip.T1 + 2*sip.T2,
+			7*sip.T1 + 3*sip.T2,
+		}, tx.sent)
+	})
 }
