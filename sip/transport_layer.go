@@ -90,9 +90,9 @@ func WithTransportLayerReadFilter(f TransportReadFilter) TransportLayerOption {
 }
 
 // TODO will be exposed
-// withTransportLayerDNSLookupIP allows to set which ip4 or ip6 to prefer on resolve
+// WithTransportLayerDNSLookupIP allows to set which ip4 or ip6 to prefer on resolve
 // default is ip4
-func withTransportLayerDNSLookupIP(preferIP string) TransportLayerOption {
+func WithTransportLayerDNSLookupIP(preferIP string) TransportLayerOption {
 	return func(l *TransportLayer) {
 		switch preferIP {
 		case "ip4":
