@@ -219,6 +219,9 @@ type AnswerOptions struct {
 	// For digest authentication
 	Username string
 	Password string
+
+	// MaxRedirects enables following 3xx Contact targets. Redirects are disabled when this is 0 or less.
+	MaxRedirects int
 }
 
 var (
@@ -228,7 +231,8 @@ var (
 // Retry stale digest nonces; see issue #329.
 const maxAuthAttempts = 2
 
-// WaitAnswer waits for success response or returns ErrDialogResponse in case non 2xx
+// WaitAnswer waits for success response or returns ErrDialogResponse in case non 2xx.
+// It follows 3xx Contact redirects when AnswerOptions.MaxRedirects is positive.
 // Canceling context while waiting 2xx will send Cancel request. It will block until 1xx provisional is not received
 // If Canceling succesfull context.Canceled error is returned
 // Returns errors:
@@ -239,11 +243,9 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 	var r *sip.Response
 	var err error
 	authAttempts := 0
-	for i := 0; ; i++ {
-		if i > 10 {
-			// Preventing some long loops
-			return fmt.Errorf("more than 10 responses received")
-		}
+	redirects := 0
+	redirectTargets := map[string]struct{}{inviteRequest.Recipient.String(): {}}
+	for {
 		select {
 		case r = <-tx.Responses():
 			s.InviteResponse = r
@@ -272,6 +274,42 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 		}
 
 		if r.IsProvisional() {
+			continue
+		}
+		if r.StatusCode >= 300 && r.StatusCode < 400 {
+			if opts.MaxRedirects <= 0 {
+				tx.Terminate()
+				return &ErrDialogResponse{Res: r}
+			}
+			if redirects >= opts.MaxRedirects {
+				tx.Terminate()
+				return &ErrDialogResponse{Res: r}
+			}
+
+			contact := r.Contact()
+			if contact == nil || contact.Address.Wildcard {
+				tx.Terminate()
+				return &ErrDialogResponse{Res: r}
+			}
+			target := contact.Address.String()
+			if _, ok := redirectTargets[target]; ok {
+				tx.Terminate()
+				return &ErrDialogResponse{Res: r}
+			}
+			redirectTargets[target] = struct{}{}
+			redirects++
+
+			tx.Terminate()
+			inviteRequest.Recipient = *contact.Address.Clone()
+			inviteRequest.SetDestination("")
+			inviteRequest.RemoveHeader("Authorization")
+			inviteRequest.RemoveHeader("Proxy-Authorization")
+			authAttempts = 0
+			tx, err = s.retryInvite(ctx, inviteRequest)
+			if err != nil {
+				return err
+			}
+			s.inviteTx = tx
 			continue
 		}
 
@@ -308,8 +346,7 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 				return digestErr
 			}
 
-			inviteRequest.RemoveHeader("Via")
-			tx, err = s.TransactionRequest(ctx, inviteRequest)
+			tx, err = s.retryInvite(ctx, inviteRequest)
 			if err != nil {
 				return err
 			}
@@ -329,6 +366,17 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 	s.ID = id
 	s.setState(sip.DialogStateEstablished)
 	return nil
+}
+
+func (s *DialogClientSession) retryInvite(ctx context.Context, req *sip.Request) (sip.ClientTransaction, error) {
+	cseq := req.CSeq()
+	if cseq == nil {
+		return nil, fmt.Errorf("INVITE request missing CSeq")
+	}
+	cseq.SeqNo = s.lastCSeqNo.Add(1)
+	cseq.MethodName = sip.INVITE
+	req.RemoveHeader("Via")
+	return s.UA.Client.TransactionRequest(ctx, req)
 }
 
 func (s *DialogClientSession) inviteCancel(ctx context.Context, tx sip.ClientTransaction) error {
@@ -495,11 +543,11 @@ func newAckRequestUAC(inviteRequest *sip.Request, inviteResponse *sip.Response, 
 	ackRequest.SipVersion = inviteRequest.SipVersion
 
 	// ACK to 2xx response should not copy over Route header(s) from original INVITE request.
-	// Instead the ACK should include Route header(s) derived from reversing the order of 
-	// Record-Route header(s) in the 2xx response. 
+	// Instead the ACK should include Route header(s) derived from reversing the order of
+	// Record-Route header(s) in the 2xx response.
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.1.2
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.2.1.1
-	
+
 	if h := inviteRequest.From(); h != nil {
 		ackRequest.AppendHeader(sip.HeaderClone(h))
 	}
@@ -560,9 +608,9 @@ func newByeRequestUAC(inviteRequest *sip.Request, inviteResponse *sip.Response, 
 	)
 	byeRequest.SipVersion = inviteRequest.SipVersion
 
-	// For the UAC side, the Route header field(s) in the BYE request are constructed from reversing the order 
+	// For the UAC side, the Route header field(s) in the BYE request are constructed from reversing the order
 	// of Record-Route header field(s) in the dialogue-establishing INVITE response such as a 2xx response.
-	// For the UAS side, the dialog route set is the list of Record-Route header fields from the 
+	// For the UAS side, the dialog route set is the list of Record-Route header fields from the
 	// dialogue-establishing INVITE request, taken in the same order.
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.1.1
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.1.2
