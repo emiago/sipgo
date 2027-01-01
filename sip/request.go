@@ -231,6 +231,13 @@ func (req *Request) Destination() string {
 	return fmt.Sprintf("%v:%v", host, port)
 }
 
+// SetDestination sets the request's next hop and clears any previously
+// resolved address so the new destination is resolved before sending.
+func (req *Request) SetDestination(dest string) {
+	req.MessageData.SetDestination(dest)
+	req.raddr = Addr{}
+}
+
 // newAckRequestNon2xx follows rules as here. This is not dialog ACK instead it is transaction ACK.
 // https://datatracker.ietf.org/doc/html/rfc3261#section-17.1.1.3
 func newAckRequestNon2xx(inviteRequest *Request, inviteResponse *Response, body []byte) *Request {

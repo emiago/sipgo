@@ -402,10 +402,7 @@ func (l *TransportLayer) WriteMsgTo(msg Message, addr string, network string) er
 
 // ClientRequestConnection is based on
 // https://www.rfc-editor.org/rfc/rfc3261#section-18.1.1
-// It is wrapper for getting and creating connection
-//
-// In case req destination is DNS resolved, destination will be cached or in
-// other words SetDestination will be called
+// It reuses the resolved address on the request when available.
 func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Request) (c Connection, err error) {
 	network := NetworkToLower(req.Transport())
 	transport := l.getTransport(network)
@@ -413,14 +410,16 @@ func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Reque
 		return nil, fmt.Errorf("transport %s is not supported", network)
 	}
 
-	raddr := Addr{}
+	raddr := req.raddr
 	dhost, dport, err := ParseAddr(req.Destination())
 	if err != nil {
 		return nil, fmt.Errorf("parse address failed for %s: %w", req.Destination(), err)
 	}
 
-	if err := l.resolveRemoteAddr(ctx, network, dhost, dport, req.Recipient.Scheme, &raddr); err != nil {
-		return nil, err
+	if raddr.IP == nil || raddr.Port == 0 {
+		if err := l.resolveRemoteAddr(ctx, network, dhost, dport, req.Recipient.Scheme, &raddr); err != nil {
+			return nil, err
+		}
 	}
 
 	// Now use Via header to determine our local address
