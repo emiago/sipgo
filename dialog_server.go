@@ -32,12 +32,18 @@ func (s *DialogServerSession) ReadAck(req *sip.Request, tx sip.ServerTransaction
 
 func (s *DialogServerSession) ReadBye(req *sip.Request, tx sip.ServerTransaction) error {
 	// Make sure this is bye for this dialog
-	if err := s.validateRequest(req); err != nil {
+	if s.inviteTx == nil {
+		if err := s.ReadRequest(req, tx); err != nil {
+			return err
+		}
+	} else if err := s.validateRequest(req); err != nil {
 		return err
 	}
 
 	defer s.Close()
-	defer s.inviteTx.Terminate() // Terminat`es Invite transaction
+	if s.inviteTx != nil {
+		defer s.inviteTx.Terminate()
+	}
 
 	res := sip.NewResponseFromRequest(req, 200, "OK", nil)
 	if err := tx.Respond(res); err != nil {
@@ -260,6 +266,9 @@ func (s *DialogServerSession) authDigest(chal *digest.Challenge, opts digest.Opt
 // that dialog ID do match
 func (s *DialogServerSession) WriteResponse(res *sip.Response) error {
 	tx := s.inviteTx
+	if tx == nil {
+		return ErrDialogNoInviteTransaction
+	}
 
 	if res.Contact() == nil {
 		// Add our default contact header
@@ -352,10 +361,16 @@ func (s *DialogServerSession) WriteResponse(res *sip.Response) error {
 }
 
 func (s *DialogServerSession) Bye(ctx context.Context) error {
-	req := s.Dialog.InviteRequest
-	cont := s.Dialog.InviteRequest.Contact()
-	bye := sip.NewRequest(sip.BYE, cont.Address)
-	bye.SetTransport(req.Transport())
+	target, ok := s.RemoteTarget()
+	if !ok {
+		contact := s.InviteRequest.Contact()
+		if contact == nil {
+			return ErrDialogInviteNoContact
+		}
+		target = *contact.Address.Clone()
+	}
+	bye := sip.NewRequest(sip.BYE, target)
+	bye.SetTransport(s.InviteRequest.Transport())
 
 	return s.WriteBye(ctx, bye)
 }
@@ -381,11 +396,15 @@ func (s *DialogServerSession) WriteBye(ctx context.Context, bye *sip.Request) er
 		return fmt.Errorf("can not send bye on NON success response")
 	}
 
-	// This is tricky
-	defer s.inviteTx.Terminate() // Terminates INVITE in all cases
+	if s.inviteTx != nil {
+		defer s.inviteTx.Terminate()
+	}
 	for {
 		state = s.state.Load()
 		if sip.DialogState(state) < sip.DialogStateConfirmed {
+			if s.inviteTx == nil {
+				return ErrDialogNoInviteTransaction
+			}
 			select {
 			case <-s.inviteTx.Done():
 				// Wait until we timeout

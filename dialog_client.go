@@ -22,14 +22,21 @@ type DialogClientSession struct {
 }
 
 func (s *DialogClientSession) ReadBye(req *sip.Request, tx sip.ServerTransaction) error {
+	if s.inviteTx == nil {
+		if err := s.ReadRequest(req, tx); err != nil {
+			return err
+		}
+	}
 	s.setState(sip.DialogStateEnded)
 
 	res := sip.NewResponseFromRequest(req, 200, "OK", nil)
 	if err := tx.Respond(res); err != nil {
 		return err
 	}
-	defer s.Close()              // Delete our dialog always
-	defer s.inviteTx.Terminate() // Terminates Invite transaction
+	defer s.Close()
+	if s.inviteTx != nil {
+		defer s.inviteTx.Terminate()
+	}
 
 	// select {
 	// case <-tx.Done():
@@ -180,6 +187,8 @@ func (s *DialogClientSession) Close() error {
 func (d *DialogClientSession) Invite(ctx context.Context, options ...ClientRequestOption) error {
 	cli := d.UA.Client
 	inviteReq := d.InviteRequest
+	// The initial outbound INVITE supplies only the local sequence number.
+	d.remoteCSeqNo.Store(0)
 
 	var err error
 	d.inviteTx, err = func() (sip.ClientTransaction, error) {
@@ -236,6 +245,9 @@ const maxAuthAttempts = 2
 // - any internal in case waiting answer failed for different reasons
 func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions) error {
 	tx, inviteRequest := s.inviteTx, s.InviteRequest
+	if tx == nil {
+		return ErrDialogNoInviteTransaction
+	}
 	var r *sip.Response
 	var err error
 	authAttempts := 0
@@ -327,6 +339,9 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 	s.inviteTx = tx
 	s.InviteResponse = r
 	s.ID = id
+	if contact := r.Contact(); contact != nil {
+		s.SetRemoteTarget(&contact.Address)
+	}
 	s.setState(sip.DialogStateEstablished)
 	return nil
 }
@@ -394,6 +409,9 @@ func (s *DialogClientSession) Ack(ctx context.Context) error {
 // WriteAck sends the ACK for the session's initial INVITE. If ack has no CSeq,
 // it uses the sequence number of that INVITE.
 func (s *DialogClientSession) WriteAck(ctx context.Context, ack *sip.Request) error {
+	if s.inviteTx == nil {
+		return ErrDialogNoInviteTransaction
+	}
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-13.2.2.4
 	//
 	// Once the ACK has been constructed, the procedures of [4] are used to
@@ -436,6 +454,9 @@ func (s *DialogClientSession) Bye(ctx context.Context) error {
 		return fmt.Errorf("bye: can not send as no invite response present")
 	}
 	bye := newByeRequestUAC(s.InviteRequest, s.InviteResponse, nil)
+	if target, ok := s.RemoteTarget(); ok {
+		bye.Recipient = target
+	}
 	return s.WriteBye(ctx, bye)
 }
 
@@ -458,8 +479,10 @@ func (s *DialogClientSession) WriteBye(ctx context.Context, bye *sip.Request) er
 	if err != nil {
 		return err
 	}
-	defer s.inviteTx.Terminate() // Terminates INVITE in all cases
-	defer tx.Terminate()         // Terminates current transaction
+	if s.inviteTx != nil {
+		defer s.inviteTx.Terminate()
+	}
+	defer tx.Terminate()
 
 	// Wait 200
 	select {
@@ -495,11 +518,11 @@ func newAckRequestUAC(inviteRequest *sip.Request, inviteResponse *sip.Response, 
 	ackRequest.SipVersion = inviteRequest.SipVersion
 
 	// ACK to 2xx response should not copy over Route header(s) from original INVITE request.
-	// Instead the ACK should include Route header(s) derived from reversing the order of 
-	// Record-Route header(s) in the 2xx response. 
+	// Instead the ACK should include Route header(s) derived from reversing the order of
+	// Record-Route header(s) in the 2xx response.
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.1.2
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.2.1.1
-	
+
 	if h := inviteRequest.From(); h != nil {
 		ackRequest.AppendHeader(sip.HeaderClone(h))
 	}
@@ -560,9 +583,9 @@ func newByeRequestUAC(inviteRequest *sip.Request, inviteResponse *sip.Response, 
 	)
 	byeRequest.SipVersion = inviteRequest.SipVersion
 
-	// For the UAC side, the Route header field(s) in the BYE request are constructed from reversing the order 
+	// For the UAC side, the Route header field(s) in the BYE request are constructed from reversing the order
 	// of Record-Route header field(s) in the dialogue-establishing INVITE response such as a 2xx response.
-	// For the UAS side, the dialog route set is the list of Record-Route header fields from the 
+	// For the UAS side, the dialog route set is the list of Record-Route header fields from the
 	// dialogue-establishing INVITE request, taken in the same order.
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.1.1
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-12.1.2

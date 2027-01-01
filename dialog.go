@@ -10,10 +10,14 @@ import (
 )
 
 var (
-	ErrDialogOutsideDialog   = errors.New("Call/Transaction Outside Dialog")
-	ErrDialogDoesNotExists   = errors.New("Call/Transaction Does Not Exist")
-	ErrDialogInviteNoContact = errors.New("no Contact header")
-	ErrDialogInvalidCseq     = errors.New("invalid CSEQ number")
+	ErrDialogOutsideDialog       = errors.New("Call/Transaction Outside Dialog")
+	ErrDialogDoesNotExists       = errors.New("Call/Transaction Does Not Exist")
+	ErrDialogInviteNoContact     = errors.New("no Contact header")
+	ErrDialogInvalidCseq         = errors.New("invalid CSEQ number")
+	// ErrDialogNoInviteTransaction indicates an operation requires the original INVITE transaction.
+	//
+	// Experimental: this API may change in a future release.
+	ErrDialogNoInviteTransaction = errors.New("dialog has no initial INVITE transaction")
 )
 
 type ErrDialogResponse struct {
@@ -40,6 +44,9 @@ type Dialog struct {
 	// Use it only as read only and do not change values
 	InviteResponse *sip.Response
 
+	// See https://www.rfc-editor.org/rfc/rfc3261.html#section-12.2 for target refresh.
+	remoteTarget atomic.Pointer[sip.Uri]
+
 	state atomic.Int32
 
 	ctx    context.Context
@@ -53,6 +60,7 @@ func (d *Dialog) Init() {
 	d.ctx, d.cancel = context.WithCancelCause(context.Background())
 	d.state = atomic.Int32{}
 	d.lastCSeqNo = atomic.Uint32{}
+	d.remoteTarget.Store(nil)
 
 	// We may have sequence number initialized
 	if cseq := d.InviteRequest.CSeq(); cseq != nil {
@@ -151,6 +159,32 @@ func (d *Dialog) CSEQ() uint32 {
 	return d.lastCSeqNo.Load()
 }
 
+// RemoteCSEQ returns the last recorded sequence number received from the peer.
+//
+// Experimental: this API may change in a future release.
+func (d *Dialog) RemoteCSEQ() uint32 {
+	return d.remoteCSeqNo.Load()
+}
+
+// RemoteTarget returns a copy of the peer URI and whether it is known.
+//
+// Experimental: this API may change in a future release.
+func (d *Dialog) RemoteTarget() (sip.Uri, bool) {
+	if target := d.remoteTarget.Load(); target != nil {
+		return *target.Clone(), true
+	}
+	return sip.Uri{}, false
+}
+
+// SetRemoteTarget saves the peer URI. Nil keeps the current target.
+//
+// Experimental: this API may change in a future release.
+func (d *Dialog) SetRemoteTarget(target *sip.Uri) {
+	if target != nil {
+		d.remoteTarget.Store(target.Clone())
+	}
+}
+
 func (d *Dialog) Context() context.Context {
 	return d.ctx
 }
@@ -160,7 +194,11 @@ func (d *Dialog) ReadRequest(req *sip.Request, tx sip.ServerTransaction) error {
 	// prepared to receive and process requests with CSeq values more than
 	// one higher than the previous received request.
 	oldCseq := d.remoteCSeqNo.Load()
-	newSeqNo := req.CSeq().SeqNo
+	cseq := req.CSeq()
+	if cseq == nil {
+		return ErrDialogInvalidCseq
+	}
+	newSeqNo := cseq.SeqNo
 	if newSeqNo < oldCseq {
 		return ErrDialogInvalidCseq
 	}

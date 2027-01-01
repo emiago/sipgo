@@ -3,6 +3,7 @@ package sipgo
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/emiago/sipgo/sip"
 	"github.com/google/uuid"
@@ -23,7 +24,8 @@ type DialogUA struct {
 
 func (c *DialogUA) ReadInvite(inviteRequest *sip.Request, tx sip.ServerTransaction) (*DialogServerSession, error) {
 	// do some minimal validation
-	if inviteRequest.Contact() == nil {
+	contact := inviteRequest.Contact()
+	if contact == nil {
 		return nil, ErrDialogInviteNoContact
 	}
 	if inviteRequest.CSeq() == nil {
@@ -57,6 +59,7 @@ func (c *DialogUA) ReadInvite(inviteRequest *sip.Request, tx sip.ServerTransacti
 		ua:       c,
 	}
 	dtx.Init()
+	dtx.SetRemoteTarget(&contact.Address)
 
 	if !tx.OnCancel(func(r *sip.Request) {
 		state := dtx.LoadState()
@@ -128,4 +131,102 @@ func (c *DialogUA) WriteInvite(ctx context.Context, inviteReq *sip.Request, opti
 	dtx.Dialog.Init()
 
 	return dtx, dtx.Invite(ctx, options...)
+}
+
+// DialogRestoreOptions holds state beyond the original INVITE and response.
+//
+// Experimental: this API may change in a future release.
+type DialogRestoreOptions struct {
+	// Zero defaults to the INVITE CSeq in the inviting direction.
+	LocalCSeq, RemoteCSeq uint32
+
+	// RemoteTarget restores a refreshed peer Contact URI.
+	RemoteTarget *sip.Uri
+}
+
+// RestoreClientSession restores an ACKed outbound dialog from its INVITE and 2xx.
+// On success the session owns invite. Register the session for routing.
+//
+// Experimental: this API may change in a future release.
+func (ua *DialogUA) RestoreClientSession(invite *sip.Request, answer *sip.Response, opts DialogRestoreOptions) (*DialogClientSession, error) {
+	session := &DialogClientSession{UA: ua}
+	if err := ua.restoreDialog(&session.Dialog, invite, answer, opts, false); err != nil {
+		return nil, err
+	}
+	return session, nil
+}
+
+// RestoreServerSession restores an ACKed inbound dialog from its INVITE and 2xx.
+// On success the session owns invite and sets its To tag. Register it for routing.
+//
+// Experimental: this API may change in a future release.
+func (ua *DialogUA) RestoreServerSession(invite *sip.Request, answer *sip.Response, opts DialogRestoreOptions) (*DialogServerSession, error) {
+	session := &DialogServerSession{ua: ua}
+	if err := ua.restoreDialog(&session.Dialog, invite, answer, opts, true); err != nil {
+		return nil, err
+	}
+	return session, nil
+}
+
+func (ua *DialogUA) restoreDialog(dialog *Dialog, invite *sip.Request, answer *sip.Response, opts DialogRestoreOptions, server bool) error {
+	// validate we have right requests
+	if invite == nil || !invite.IsInvite() || answer == nil || !answer.IsSuccess() {
+		return fmt.Errorf("restore dialog: expected initial INVITE and 2xx response")
+	}
+	inviteCSeq, answerCSeq := invite.CSeq(), answer.CSeq()
+	if inviteCSeq == nil || answerCSeq == nil || inviteCSeq.MethodName != sip.INVITE || *inviteCSeq != *answerCSeq {
+		return ErrDialogInvalidCseq
+	}
+	inviteContact, answerContact := invite.Contact(), answer.Contact()
+	if inviteContact == nil || answerContact == nil {
+		return ErrDialogInviteNoContact
+	}
+
+	id, err := sip.DialogIDFromResponse(answer)
+	if err != nil {
+		return fmt.Errorf("restore dialog: %w", err)
+	}
+
+	if invite.From() == nil || invite.To() == nil || invite.CallID() == nil {
+		return ErrDialogOutsideDialog
+	}
+
+	answerTag, _ := answer.To().Params.Get("tag")
+	fromTag, _ := invite.From().Params.Get("tag")
+	answerFromTag, _ := answer.From().Params.Get("tag")
+	if fromTag == "" || answerTag == "" || fromTag != answerFromTag || invite.CallID().Value() != answer.CallID().Value() {
+		return ErrDialogOutsideDialog
+	}
+	if tag, ok := invite.To().Params.Get("tag"); ok && tag != answerTag {
+		return ErrDialogOutsideDialog
+	}
+	localCSeq, remoteCSeq := opts.LocalCSeq, opts.RemoteCSeq
+	invitingCSeq := &localCSeq
+	if server {
+		invitingCSeq = &remoteCSeq
+	}
+	if *invitingCSeq == 0 {
+		*invitingCSeq = inviteCSeq.SeqNo
+	}
+	if *invitingCSeq < inviteCSeq.SeqNo {
+		return ErrDialogInvalidCseq
+	}
+	target := &answerContact.Address
+	if server {
+		invite.To().Params.Add("tag", answerTag)
+		target = &inviteContact.Address
+	}
+	if opts.RemoteTarget != nil {
+		target = opts.RemoteTarget
+	}
+	answer = answer.Clone()
+	answer.SetBody(slices.Clone(answer.Body()))
+	dialog.ID = id
+	dialog.InviteRequest = invite
+	dialog.InviteResponse = answer
+	dialog.InitWithState(sip.DialogStateConfirmed)
+	dialog.SetRemoteTarget(target)
+	dialog.lastCSeqNo.Store(localCSeq)
+	dialog.remoteCSeqNo.Store(remoteCSeq)
+	return nil
 }
