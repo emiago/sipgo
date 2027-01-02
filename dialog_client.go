@@ -52,7 +52,12 @@ func (s *DialogClientSession) ReadBye(req *sip.Request, tx sip.ServerTransaction
 // It does not provide INVITE CANCEL as it could be REINVITE
 // Use WaitAnswer when creating initial INVITE to have CANCEL sending.
 func (s *DialogClientSession) Do(ctx context.Context, req *sip.Request) (*sip.Response, error) {
-	tx, err := s.TransactionRequest(ctx, req)
+	return s.DoWithOptions(ctx, req)
+}
+
+// DoWithOptions applies explicit transport options to an in-dialog request.
+func (s *DialogClientSession) DoWithOptions(ctx context.Context, req *sip.Request, options ...DialogRequestOption) (*sip.Response, error) {
+	tx, err := s.TransactionRequestWithOptions(ctx, req, options...)
 	if err != nil {
 		return nil, err
 	}
@@ -78,9 +83,20 @@ func (s *DialogClientSession) Do(ctx context.Context, req *sip.Request) (*sip.Re
 // https://www.rfc-editor.org/rfc/rfc3261#section-12.2.1
 // This ensures that you have proper request done within dialog. You should avoid setting any Dialog header (cseq, from, to, callid)
 func (s *DialogClientSession) TransactionRequest(ctx context.Context, req *sip.Request) (sip.ClientTransaction, error) {
+	return s.TransactionRequestWithOptions(ctx, req)
+}
+
+// TransactionRequestWithOptions applies explicit transport options to an in-dialog request.
+func (s *DialogClientSession) TransactionRequestWithOptions(ctx context.Context, req *sip.Request, options ...DialogRequestOption) (sip.ClientTransaction, error) {
+	if err := validateDialogRequestOptions(s.InviteRequest, s.InviteResponse, req, options); err != nil {
+		return nil, err
+	}
+	// Keep only a destination set by the caller.
+	destination := req.MessageData.Destination()
 	if err := s.buildReq(req); err != nil {
 		return nil, err
 	}
+	applyDialogRequestOptions(req, destination, options)
 
 	// Passing option to avoid CSEQ apply
 	return s.UA.Client.TransactionRequest(ctx, req, s.requestValidate)
@@ -461,6 +477,11 @@ func (s *DialogClientSession) Bye(ctx context.Context) error {
 }
 
 func (s *DialogClientSession) WriteBye(ctx context.Context, bye *sip.Request) error {
+	return s.WriteByeWithOptions(ctx, bye)
+}
+
+// WriteByeWithOptions applies explicit transport options to an in-dialog request.
+func (s *DialogClientSession) WriteByeWithOptions(ctx context.Context, bye *sip.Request, options ...DialogRequestOption) error {
 	defer s.Close()
 
 	state := s.state.Load()
@@ -475,7 +496,7 @@ func (s *DialogClientSession) WriteBye(ctx context.Context, bye *sip.Request) er
 		return fmt.Errorf("Dialog not confirmed or did not receive yet any response")
 	}
 
-	tx, err := s.TransactionRequest(ctx, bye)
+	tx, err := s.TransactionRequestWithOptions(ctx, bye, options...)
 	if err != nil {
 		return err
 	}
