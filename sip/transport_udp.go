@@ -47,6 +47,20 @@ func (t *TransportUDP) Close() error {
 	// Closing listeners is caller thing.
 }
 
+// Prepare registers a bound listener socket in the connection pool before Serve
+// starts reading it (#367). A caller woken by the server's ready signal then
+// finds this listener instead of binding its address again, which fails with
+// EADDRINUSE because the socket is already bound here.
+func (t *TransportUDP) Prepare(conn net.PacketConn) *UDPConnection {
+	c := &UDPConnection{
+		PacketConn: conn,
+		PacketAddr: conn.LocalAddr().String(),
+		Listener:   true,
+	}
+	t.pool.Add(c.PacketAddr, c)
+	return c
+}
+
 // ServeConn is direct way to provide conn on which this worker will listen
 func (t *TransportUDP) Serve(conn net.PacketConn, handler MessageHandler) error {
 	t.log.Debug("begin listening", "network", t.Network(), "addr", conn.LocalAddr().String())
@@ -57,6 +71,13 @@ func (t *TransportUDP) Serve(conn net.PacketConn, handler MessageHandler) error 
 		PacketConn: conn,
 		PacketAddr: conn.LocalAddr().String(),
 		Listener:   true,
+	}
+
+	// A listener that Prepare already registered is in the pool under its local
+	// address; keep that object, so a writer that took it before Serve started
+	// writes through the same socket this loop reads.
+	if prepared, ok := t.pool.getUnref(c.PacketAddr).(*UDPConnection); ok && prepared.PacketConn == conn {
+		c = prepared
 	}
 
 	t.pool.Add(c.PacketAddr, c)

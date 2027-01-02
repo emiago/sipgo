@@ -120,6 +120,11 @@ func (srv *Server) ListenAndServe(ctx context.Context, network string, addr stri
 		}
 
 		go watchContext(udpConn)
+		// Register the listener before signalling readiness: a caller woken by
+		// the signal can send a request immediately, and its Via carries this
+		// listener's host:port, so the connection has to be in the pool already
+		// or the request binds the port again (#367).
+		srv.tp.PrepareUDP(udpConn)
 		listenReadyCtx(ctx, network, udpConn.LocalAddr().String())
 		return srv.tp.ServeUDP(udpConn)
 
